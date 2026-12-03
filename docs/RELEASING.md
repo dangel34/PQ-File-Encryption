@@ -79,12 +79,14 @@ Monitor progress in the **Actions** tab on GitHub. Once complete, open the draft
 Publishing `pqfile` and `pqfile-cli` is **automated** via `.github/workflows/publish.yml`, which triggers when a draft release is published on this repository's own commits (forks cannot trigger it).
 
 The workflow:
-1. Checks out the exact commit SHA from the Release workflow run.
-2. Publishes `pqfile` with `cargo publish -p pqfile --locked`.
-3. Polls the crates.io index until `pqfile` is visible (up to 5 minutes, checking every 10 seconds).
-4. Publishes `pqfile-cli` with `cargo publish -p pqfile-cli --locked`.
+1. Checks out the released tag and skips any crate version already on crates.io.
+2. Runs `cargo semver-checks` for `pqfile` against the latest published version.
+3. Exchanges the job's GitHub OIDC token for a short-lived (30 minute) crates.io token via `rust-lang/crates-io-auth-action` (crates.io Trusted Publishing). No long-lived `CARGO_REGISTRY_TOKEN` secret is used.
+4. Publishes `pqfile`, then publishes `pqfile-cli`, retrying for up to 12 minutes while the sparse index catches up.
 
-No manual steps are needed. Monitor the **Actions** tab for the "Publish to crates.io" workflow.
+No manual steps are needed per release. Monitor the **Actions** tab for the "Publish to crates.io" workflow.
+
+**One-time setup for Trusted Publishing** (done once per crate, by an owner): on crates.io, open each crate's **Settings -> Trusted Publishing** page (`pqfile` and `pqfile-cli`) and add a GitHub publisher with repository owner `dangel34`, repository `PQ-File-Encryption`, workflow filename `publish.yml`, and environment `release`. After the first successful OIDC publish, delete the old `CARGO_REGISTRY_TOKEN` repository secret and revoke that token at <https://crates.io/settings/tokens>.
 
 ### Emergency manual publish
 

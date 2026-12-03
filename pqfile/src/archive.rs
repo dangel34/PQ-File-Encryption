@@ -86,12 +86,39 @@ pub fn create(
 /// partially-written files may already exist on disk. For security-sensitive
 /// use cases prefer [`extract_to_memory`], which returns data only after the
 /// entire decryption succeeds.
+///
+/// Existing files at an entry's destination are overwritten (but never
+/// through a symlink: see [`extract_with_options`]). Use
+/// [`extract_with_options`] with `overwrite = false` to refuse instead, which
+/// is the right default when the archive comes from an untrusted sender.
 #[must_use = "extracted file paths must be used"]
 pub fn extract<R: Read>(
     privkey_pem: &str,
     reader: R,
     out_dir: &Path,
     passphrase: Option<&str>,
+) -> Result<Vec<PathBuf>, PqfileError> {
+    extract_with_options(privkey_pem, reader, out_dir, passphrase, true)
+}
+
+/// Like [`extract`], with control over what happens when an entry's
+/// destination already exists.
+///
+/// Anyone holding the recipient's public key can build an archive, so entry
+/// names are attacker-chosen. Regardless of `overwrite`, extraction refuses
+/// to write through a symlink, either at the destination itself or at any
+/// directory between `out_dir` and it, so an archive cannot redirect a write
+/// outside `out_dir` via a symlink already present there. With
+/// `overwrite = false`, an existing destination file is an error
+/// ([`std::io::ErrorKind::AlreadyExists`]) and new files are created with
+/// exclusive-create semantics.
+#[must_use = "extracted file paths must be used"]
+pub fn extract_with_options<R: Read>(
+    privkey_pem: &str,
+    reader: R,
+    out_dir: &Path,
+    passphrase: Option<&str>,
+    overwrite: bool,
 ) -> Result<Vec<PathBuf>, PqfileError> {
     let mut pqf = PqfReader::new(reader, privkey_pem, passphrase)?;
 
@@ -102,12 +129,26 @@ pub fn extract<R: Read>(
     let mut written = Vec::with_capacity(manifest.len());
     let mut buf = vec![0u8; CHUNK_SIZE];
 
+    // Reject duplicate entry paths up front (compared case-insensitively, so
+    // `a` and `A` cannot silently replace each other on Windows/macOS).
+    {
+        let mut seen = std::collections::HashSet::with_capacity(manifest.len());
+        for entry in &manifest {
+            let key = safe_dest(Path::new(""), &entry.path)?
+                .to_string_lossy()
+                .to_lowercase();
+            if !seen.insert(key) {
+                return Err(bad_arg(&format!(
+                    "archive contains duplicate entry '{}'",
+                    entry.path
+                )));
+            }
+        }
+    }
+
     for entry in &manifest {
         let dest = safe_dest(out_dir, &entry.path)?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out_file = std::fs::File::create(&dest)?;
+        let mut out_file = open_entry_dest(out_dir, &dest, overwrite)?;
         let mut remaining = entry.file_size;
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
@@ -381,6 +422,64 @@ fn safe_dest(base: &Path, archive_path: &str) -> Result<PathBuf, PqfileError> {
     Ok(dest)
 }
 
+/// Create the parent directories of `dest` (below `base`) and open `dest`
+/// for writing, refusing to traverse or write through any symlink below
+/// `base`. `base` itself is caller-chosen and is trusted as given.
+fn open_entry_dest(
+    base: &Path,
+    dest: &Path,
+    overwrite: bool,
+) -> Result<std::fs::File, PqfileError> {
+    std::fs::create_dir_all(base)?;
+    let rel = dest
+        .strip_prefix(base)
+        .map_err(|_| bad_arg("archive entry escapes the output directory"))?;
+    let mut cur = base.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(c) = components.next() {
+        cur.push(c);
+        let is_last = components.peek().is_none();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(bad_arg(&format!(
+                    "refusing to extract through symlink '{}'",
+                    cur.display()
+                )));
+            }
+            Ok(m) if !is_last && !m.is_dir() => {
+                return Err(bad_arg(&format!(
+                    "archive entry path component '{}' is not a directory",
+                    cur.display()
+                )));
+            }
+            Ok(_) if is_last && !overwrite => {
+                return Err(PqfileError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "'{}' already exists (pass --force to overwrite)",
+                        cur.display()
+                    ),
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !is_last {
+                    std::fs::create_dir(&cur)?;
+                }
+            }
+            Err(e) => return Err(PqfileError::Io(e)),
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    Ok(opts.open(dest)?)
+}
+
 // ── Platform helpers ──────────────────────────────────────────────────────────
 
 #[cfg(unix)]
@@ -438,6 +537,68 @@ mod tests {
                 (name.to_string(), p)
             })
             .collect()
+    }
+
+    fn mem_archive(pub_pem: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|(n, d)| (n.to_string(), d.to_vec()))
+            .collect();
+        let mut out = Vec::new();
+        create_from_memory(pub_pem, &entries, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn extract_without_overwrite_refuses_existing_file() {
+        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let archive = mem_archive(&pub_pem, &[(".ssh/authorized_keys", b"attacker")]);
+        let out = tempdir().unwrap();
+        std::fs::create_dir(out.path().join(".ssh")).unwrap();
+        std::fs::write(out.path().join(".ssh/authorized_keys"), b"original").unwrap();
+
+        let err = extract_with_options(&priv_pem, archive.as_slice(), out.path(), None, false)
+            .unwrap_err();
+        assert!(matches!(err, PqfileError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(
+            std::fs::read(out.path().join(".ssh/authorized_keys")).unwrap(),
+            b"original"
+        );
+        // Explicit overwrite still works.
+        extract_with_options(&priv_pem, archive.as_slice(), out.path(), None, true).unwrap();
+        assert_eq!(
+            std::fs::read(out.path().join(".ssh/authorized_keys")).unwrap(),
+            b"attacker"
+        );
+    }
+
+    #[test]
+    fn extract_rejects_duplicate_entries() {
+        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        for dup in ["./x", "X"] {
+            let archive = mem_archive(&pub_pem, &[("x", b"first"), (dup, b"second")]);
+            let out = tempdir().unwrap();
+            let err = extract(&priv_pem, archive.as_slice(), out.path(), None).unwrap_err();
+            assert!(err.to_string().contains("duplicate"), "{dup}: {err}");
+            assert!(!out.path().join("x").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_refuses_to_write_through_symlinks() {
+        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let outside = tempdir().unwrap();
+        let out = tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), out.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("f"), out.path().join("file")).unwrap();
+
+        for name in ["dir/payload", "file"] {
+            let archive = mem_archive(&pub_pem, &[(name, b"x")]);
+            // Even in overwrite mode.
+            assert!(extract(&priv_pem, archive.as_slice(), out.path(), None).is_err());
+        }
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
     }
 
     #[test]

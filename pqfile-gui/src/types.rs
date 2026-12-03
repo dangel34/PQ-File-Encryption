@@ -190,6 +190,13 @@ pub(crate) struct MultiFileEntry {
     pub(crate) status: OpStatus,
 }
 
+impl Drop for MultiFileEntry {
+    /// Entries hold Shamir shares and private keys as well as ordinary files.
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.data);
+    }
+}
+
 /// Which algorithm to use when generating a key pair.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(crate) enum KeygenAlgorithm {
@@ -378,12 +385,13 @@ impl Default for FileInput {
 
 impl FileInput {
     pub(crate) fn poll(&mut self) {
-        if let Ok(mut g) = self.pending.try_lock() {
-            if let Some(f) = g.take() {
-                self.name = f.name;
-                self.data = Some(f.data);
-                self.path = f.path;
-            }
+        let loaded = self.pending.try_lock().ok().and_then(|mut g| g.take());
+        if let Some(f) = loaded {
+            // The previous contents may be a private key or keyfile.
+            self.wipe_data();
+            self.name = f.name;
+            self.data = Some(f.data);
+            self.path = f.path;
         }
     }
     pub(crate) fn loaded(&self) -> bool {
@@ -396,8 +404,21 @@ impl FileInput {
     }
     pub(crate) fn clear(&mut self) {
         self.name.clear();
-        self.data = None;
+        self.wipe_data();
         self.path = None;
+    }
+    /// Zeroizes and drops the loaded bytes. A `FileInput` frequently holds a
+    /// private key PEM or a keyfile, so it is never just dropped.
+    fn wipe_data(&mut self) {
+        if let Some(mut d) = self.data.take() {
+            zeroize::Zeroize::zeroize(&mut d);
+        }
+    }
+}
+
+impl Drop for FileInput {
+    fn drop(&mut self) {
+        self.wipe_data();
     }
 }
 

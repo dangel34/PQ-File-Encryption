@@ -15,6 +15,10 @@ jobs:
     environment: release
     permissions:
       contents: read
+      # crates.io Trusted Publishing: the job exchanges its OIDC token for a
+      # short-lived (30 min) crates.io token, so no long-lived
+      # CARGO_REGISTRY_TOKEN secret exists. Same model as PyPI and npm.
+      id-token: write
     steps:
       # Check out the exact tag that was released for reproducibility.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,9 +26,9 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (pinned for 1.99.1) # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (pinned for 1.100.0) # zizmor: ignore[ref-version-mismatch]
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.0
 
       # Idempotency guard: check crates.io REST API (not the sparse index, which lags).
       # Skips publishing any crate that is already present, so re-running the workflow
@@ -64,7 +68,7 @@ jobs:
 
       - name: Install cargo-semver-checks
         if: steps.check.outputs.pqfile_published == 'false'
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-semver-checks
 
@@ -75,6 +79,11 @@ jobs:
       - name: Check pqfile API against latest published version
         if: steps.check.outputs.pqfile_published == 'false'
         run: cargo semver-checks --package pqfile --all-features
+
+      - name: Get a short-lived crates.io token (Trusted Publishing)
+        id: auth
+        if: steps.check.outputs.pqfile_published == 'false' || steps.check.outputs.cli_published == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish pqfile
         if: steps.check.outputs.pqfile_published == 'false'
@@ -89,7 +98,7 @@ jobs:
           fi
           exit $rc
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
       # Retry publishing pqfile-cli until the sparse index has pqfile visible.
       # cargo publish uses the sparse index (not the REST API), which can lag a
@@ -118,7 +127,7 @@ jobs:
           echo "pqfile-cli publish failed after all retries" >&2
           exit 1
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   deploy:
     name: Deploy to RaspberryPi
@@ -150,18 +159,23 @@ jobs:
             --dir wasm-dist/
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Close the loop on the SLSA/cosign chain release.yml already builds:
       # don't just trust checksums.txt at face value, verify it was actually
       # signed by this repo's release workflow via keyless cosign before
       # using it to authenticate the tarball we're about to deploy.
+      # Exact identity, not a regexp: only release.yml, running on this
+      # release's own tag, may have produced the signature. A prefix match on
+      # the account would accept any workflow in any of its repos.
       - name: Verify checksums signature
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           cd wasm-dist
           cosign verify-blob \
             --bundle checksums.txt.bundle \
-            --certificate-identity-regexp 'https://github.com/dangel34/.*' \
+            --certificate-identity "https://github.com/dangel34/PQ-File-Encryption/.github/workflows/release.yml@refs/tags/${RELEASE_TAG}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             checksums.txt
 

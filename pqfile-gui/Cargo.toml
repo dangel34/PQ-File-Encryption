@@ -11,22 +11,22 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pqfile = { workspace = true }
 eframe = { workspace = true }
-egui_extras = { version = "0.37", default-features = false, features = ["datepicker"] }
+egui_extras = { version = "0.38", default-features = false, features = ["datepicker"] }
 # Only used for the jiff::civil::Date type accepted by egui_extras's DatePickerButton;
 # no clock/timezone features needed here, but this must be a direct dependency for the
 # type path to be nameable (Cargo doesn't expose transitive deps' items).
-jiff = { version = "0.2", default-features = false }
-rfd = "0.17"
+jiff = { version = "1", default-features = false }
+rfd = "0.18"
 zeroize = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pem = "4"
-qrcode = { version = "0.14", default-features = false, features = ["image"] }
+qrcode = { version = "0.15", default-features = false, features = ["image"] }
 # Fingerprint hashing for the `audit` feature's log records (never touches
 # the wire format); optional so a non-audit build doesn't pay for it.
 blake3 = { version = "1", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 # CTAP2 USB HID for the FIDO2 second factor; optional so a default native build
 # never needs libusb/hidraw. No WASM target exists for this crate.
 ctap-hid-fido2 = { version = "3.5", optional = true }

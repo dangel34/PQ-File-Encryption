@@ -19,6 +19,10 @@ jobs:
           - fuzz_decrypt_bytes
           - fuzz_pem_parsing
           - fuzz_exhume
+          - fuzz_cert
+          - fuzz_fec_repair
+          - fuzz_resume_checkpoint
+          - fuzz_recipient_and_shares
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,7 +33,7 @@ jobs:
           toolchain: nightly
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-fuzz
 

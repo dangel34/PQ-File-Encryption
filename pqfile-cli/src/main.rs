@@ -704,6 +704,10 @@ enum Command {
         /// List archive contents without extracting.
         #[arg(long, default_value_t = false)]
         list: bool,
+        /// Overwrite files that already exist in the output directory.
+        /// Without it, extraction stops at the first existing file.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Sign and encrypt a file in one step.
     ///
@@ -1439,7 +1443,8 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             key,
             out,
             list,
-        } => run_extract(input, key, out, list, json),
+            force,
+        } => run_extract(input, key, out, list, force, json),
         Command::Signcrypt {
             key,
             recipient,

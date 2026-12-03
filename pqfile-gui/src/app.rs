@@ -2498,7 +2498,7 @@ impl PqfileApp {
         .show(ctx, |ui| {
             ui.add_space(6.0);
             ui.vertical_centered(|ui| {
-                let sz = modal.texture.size_vec2();
+                let sz = modal.texture.resolution_vec2();
                 let (img_rect, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
                 egui::Image::new(&modal.texture)
                     .fit_to_exact_size(sz)

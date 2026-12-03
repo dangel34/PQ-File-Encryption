@@ -10,7 +10,6 @@
 //! onto the last one without needing to decrypt anything. See
 //! `pqfile::audit`'s module docs for why that's necessary at all.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use pqfile::error::PqfileError;
@@ -76,21 +75,6 @@ impl AuditTarget {
         }
     }
 
-    /// `<log_path>.chainhash` - see the module docs for why the operator
-    /// needs this non-secret local cache at all.
-    fn chainhash_path(&self) -> PathBuf {
-        let mut s = self.log_path.as_os_str().to_owned();
-        s.push(".chainhash");
-        PathBuf::from(s)
-    }
-
-    fn read_tip(&self) -> [u8; 32] {
-        std::fs::read(self.chainhash_path())
-            .ok()
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-            .unwrap_or([0u8; 32])
-    }
-
     /// Appends one signed+encrypted event to the log and updates the
     /// chain-tip sidecar. `file_fingerprint` should be a BLAKE3 hash of the
     /// file the event concerns (the output ciphertext for `encrypt`, the
@@ -102,31 +86,22 @@ impl AuditTarget {
         file_fingerprint: [u8; 32],
         key_fingerprint: &str,
     ) -> Result<(), PqfileError> {
-        let prev_hash = self.read_tip();
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let (entry, new_tip) = pqfile::audit::build_entry(
-            prev_hash,
-            timestamp,
-            command,
-            file_fingerprint,
-            key_fingerprint,
-            &self.operator_sk_pem,
-            self.operator_sk_passphrase.as_deref().map(|z| z.as_str()),
-            &self.auditor_pubkey_pem,
-        )?;
-
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)?;
-        f.write_all(&entry)?;
-        f.sync_all()?;
-
-        std::fs::write(self.chainhash_path(), new_tip)?;
-        Ok(())
+        pqfile::audit::append_to_file(&self.log_path, |prev_hash| {
+            pqfile::audit::build_entry(
+                prev_hash,
+                timestamp,
+                command,
+                file_fingerprint,
+                key_fingerprint,
+                &self.operator_sk_pem,
+                self.operator_sk_passphrase.as_deref().map(|z| z.as_str()),
+                &self.auditor_pubkey_pem,
+            )
+        })
     }
 }
 

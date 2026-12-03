@@ -1,6 +1,6 @@
 //! Encrypted, signed, hash-chained audit log for encrypt/decrypt events.
 //!
-//! Each event becomes an [`AuditRecord`] (timestamp, command name, a BLAKE3
+//! Each event becomes an [`AuditRecord`](crate::audit::AuditRecord) (timestamp, command name, a BLAKE3
 //! fingerprint of the file involved, and a fingerprint of the key involved),
 //! signed by the operator's own ML-DSA/SLH-DSA key, then encrypted to a
 //! separate auditor's ML-KEM public key so the log's *contents* stay
@@ -19,9 +19,9 @@
 //! that only the auditor's private key decrypts entries. This means an
 //! operator appending a new record cannot decrypt the log's tail to learn
 //! the previous record's chain hash. Callers are expected to track the tip
-//! hash themselves between invocations (a small sidecar holding 32
-//! non-secret hash bytes is enough - see `pqfile-cli`'s wiring for the
-//! convention) and pass it back in as `prev_hash`; [`verify_log`] never
+//! hash themselves between invocations and pass it back in as `prev_hash`.
+//! [`append_to_file`](crate::audit::append_to_file) does this with a small non-secret `<log>.chainhash`
+//! sidecar, crash- and concurrency-safely, and is what the CLI and GUI use; [`verify_log`](crate::audit::verify_log) never
 //! needs this, since it recomputes the chain from scratch while decrypting.
 //! See `docs/ROADMAP.md`, "Encrypted audit log".
 
@@ -206,6 +206,119 @@ pub fn build_entry(
     Ok((entry, new_chain_hash))
 }
 
+/// Path of the chain-tip sidecar for `log_path`: `<log_path>.chainhash`.
+pub fn chainhash_path(log_path: &std::path::Path) -> std::path::PathBuf {
+    let mut s = log_path.as_os_str().to_owned();
+    s.push(".chainhash");
+    std::path::PathBuf::from(s)
+}
+
+/// Sidecar layout: `NEW_TIP(32) | NEW_LEN(8 LE) | PREV_TIP(32) | PREV_LEN(8 LE)`.
+/// A legacy sidecar is just a bare 32-byte tip.
+const TIP_FILE_LEN: usize = 80;
+
+fn audit_err(msg: impl Into<String>) -> PqfileError {
+    PqfileError::AuditLogInvalid(msg.into())
+}
+
+/// Works out the chain tip to link the next entry to, given the log's
+/// current length and the sidecar's contents.
+fn resolve_tip(sidecar: Option<&[u8]>, log_len: u64) -> Result<[u8; 32], PqfileError> {
+    let le = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+    let tip = |b: &[u8]| <[u8; 32]>::try_from(b).expect("32 bytes");
+    match sidecar {
+        None if log_len == 0 => Ok([0u8; 32]),
+        None => Err(audit_err(
+            "the audit log is not empty but its .chainhash tip file is missing;              refusing to append (it would restart the hash chain). Restore the              tip file or start a new log",
+        )),
+        Some(b) if b.len() == 32 => Ok(tip(b)),
+        Some(b) if b.len() == TIP_FILE_LEN => {
+            if le(&b[32..40]) == log_len {
+                Ok(tip(&b[..32]))
+            } else if le(&b[72..80]) == log_len {
+                // The tip was updated but the append itself never landed
+                // (crash in between): link to the previous tip again.
+                Ok(tip(&b[40..72]))
+            } else {
+                Err(audit_err(format!(
+                    "the audit log is {log_len} bytes, which matches neither length                      recorded in its .chainhash tip file (interrupted append or a                      writer that bypassed pqfile); refusing to append"
+                )))
+            }
+        }
+        Some(_) => Err(audit_err("the .chainhash tip file is corrupt; refusing to append")),
+    }
+}
+
+/// Appends one entry to the audit log file at `log_path`, keeping its
+/// `<log_path>.chainhash` tip sidecar in step. This is the operator side of
+/// the "callers track the tip" contract described in the module docs.
+///
+/// `build` receives the chain hash to link to (pass it to [`build_entry`] as
+/// `prev_hash`) and returns [`build_entry`]'s output.
+///
+/// Crash- and concurrency-safe: an exclusive lock on the log file is held
+/// for the whole read-tip / append / write-tip sequence, and the sidecar
+/// (written atomically, before the append) records both the previous and
+/// the new `(tip, log length)` pair, so whichever matches the log's actual
+/// length afterwards is the right one to link to. Any other state - a torn
+/// append, or a missing tip for a non-empty log - is reported as
+/// [`PqfileError::AuditLogInvalid`] rather than silently restarting the
+/// chain, which would make [`verify_log`] reject the log from then on.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn append_to_file<F>(log_path: &std::path::Path, build: F) -> Result<(), PqfileError>
+where
+    F: FnOnce([u8; 32]) -> Result<(Vec<u8>, [u8; 32]), PqfileError>,
+{
+    use std::io::Write as _;
+
+    // `read(true)`: on Windows, locking needs a handle with read or write
+    // access, and an append-only handle has neither.
+    let mut log = std::fs::OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    // Released when `log` is dropped.
+    log.lock()?;
+    let log_len = log.metadata()?.len();
+
+    let tip_path = chainhash_path(log_path);
+    let sidecar = match std::fs::read(&tip_path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(PqfileError::Io(e)),
+    };
+    let prev_tip = resolve_tip(sidecar.as_deref(), log_len)?;
+
+    let (entry, new_tip) = build(prev_tip)?;
+    let new_len = log_len
+        .checked_add(entry.len() as u64)
+        .ok_or_else(|| audit_err("audit log length overflow"))?;
+
+    let mut record = Vec::with_capacity(TIP_FILE_LEN);
+    record.extend_from_slice(&new_tip);
+    record.extend_from_slice(&new_len.to_le_bytes());
+    record.extend_from_slice(&prev_tip);
+    record.extend_from_slice(&log_len.to_le_bytes());
+    let mut tmp_name = tip_path.file_name().unwrap_or_default().to_owned();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = tip_path.with_file_name(tmp_name);
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&record)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp_path, &tip_path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PqfileError::Io(e));
+    }
+
+    log.write_all(&entry)?;
+    log.sync_all()?;
+    Ok(())
+}
+
 /// Reads every length-prefixed entry from `log` in order, decrypts each
 /// with the auditor's private key, and verifies its signature against the
 /// operator's verifying key plus its chain link to the previous entry.
@@ -260,11 +373,21 @@ pub fn verify_log<R: Read>(
             }
             _ => {}
         }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        let mut encrypted = vec![0u8; len];
-        log.read_exact(&mut encrypted).map_err(|e| {
-            PqfileError::AuditLogInvalid(format!("entry {index}: truncated body: {e}"))
-        })?;
+        let len = u64::from(u32::from_le_bytes(len_buf));
+        // Don't pre-allocate an attacker-chosen size: a tampered length
+        // prefix must surface as AuditLogInvalid, not an allocation abort.
+        let mut encrypted = Vec::new();
+        log.by_ref()
+            .take(len)
+            .read_to_end(&mut encrypted)
+            .map_err(|e| {
+                PqfileError::AuditLogInvalid(format!("entry {index}: could not read body: {e}"))
+            })?;
+        if (encrypted.len() as u64) < len {
+            return Err(PqfileError::AuditLogInvalid(format!(
+                "entry {index}: truncated body"
+            )));
+        }
 
         let mut signed_blob = Vec::new();
         crate::decrypt::decrypt_stream(
@@ -346,6 +469,94 @@ mod tests {
 
     fn blake3_of(data: &[u8]) -> [u8; 32] {
         *blake3::hash(data).as_bytes()
+    }
+
+    #[test]
+    fn append_to_file_survives_crash_between_tip_write_and_append() {
+        let (auditor_pub, auditor_priv) = keygen_bytes(768, None).unwrap();
+        let signer = sign_keygen_bytes(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let build = |prev: [u8; 32], cmd: &str| {
+            build_entry(
+                prev,
+                1,
+                cmd,
+                [7u8; 32],
+                "k",
+                &signer.sk_pem,
+                None,
+                &auditor_pub,
+            )
+        };
+
+        append_to_file(&log_path, |p| build(p, "encrypt")).unwrap();
+        // Simulate a crash after the tip sidecar was updated but before the
+        // entry reached the log: the entry is built and the tip rewritten,
+        // then the log is put back to its pre-append length.
+        let before = std::fs::read(&log_path).unwrap();
+        append_to_file(&log_path, |p| build(p, "lost")).unwrap();
+        std::fs::write(&log_path, &before).unwrap();
+        // The next append must link to the last entry actually in the log.
+        append_to_file(&log_path, |p| build(p, "decrypt")).unwrap();
+
+        let log = std::fs::read(&log_path).unwrap();
+        let (records, _) = verify_log(
+            &mut log.as_slice(),
+            &signer.vk_pem,
+            &auditor_priv,
+            None,
+            None,
+        )
+        .unwrap();
+        let cmds: Vec<_> = records.iter().map(|r| r.command.as_str()).collect();
+        assert_eq!(cmds, ["encrypt", "decrypt"]);
+    }
+
+    #[test]
+    fn append_to_file_refuses_to_restart_chain_or_append_after_torn_write() {
+        let (auditor_pub, _) = keygen_bytes(768, None).unwrap();
+        let signer = sign_keygen_bytes(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let build = |prev: [u8; 32]| {
+            build_entry(
+                prev,
+                1,
+                "encrypt",
+                [7u8; 32],
+                "k",
+                &signer.sk_pem,
+                None,
+                &auditor_pub,
+            )
+        };
+        append_to_file(&log_path, build).unwrap();
+
+        // Torn append: extra bytes the sidecar knows nothing about.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"xx").unwrap();
+        drop(f);
+        assert!(matches!(
+            append_to_file(&log_path, build),
+            Err(PqfileError::AuditLogInvalid(_))
+        ));
+
+        // Missing tip for a non-empty log.
+        std::fs::remove_file(chainhash_path(&log_path)).unwrap();
+        assert!(matches!(
+            append_to_file(&log_path, build),
+            Err(PqfileError::AuditLogInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_tip_accepts_legacy_32_byte_sidecar() {
+        assert_eq!(resolve_tip(Some(&[9u8; 32]), 1234).unwrap(), [9u8; 32]);
+        assert_eq!(resolve_tip(None, 0).unwrap(), [0u8; 32]);
     }
 
     #[test]

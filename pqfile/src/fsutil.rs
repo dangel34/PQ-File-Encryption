@@ -1,5 +1,7 @@
-//! Internal filesystem helpers shared by every code path that writes private
-//! key or Shamir share material to disk.
+//! Filesystem helpers shared by every code path that writes private key or
+//! Shamir share material to disk. [`write_private_file`](crate::fsutil::write_private_file) is public so that
+//! applications built on `pqfile` (the GUI included) write secrets exactly
+//! the same way the library does.
 
 use std::path::{Path, PathBuf};
 
@@ -13,14 +15,29 @@ use std::path::{Path, PathBuf};
 /// This closes two gaps a plain "write, then chmod" sequence leaves open:
 /// - **No permissive window.** The temporary file is created with its final
 ///   restricted permissions in the same syscall that creates it (Unix), or
-///   has them applied while still empty (Windows) - contents are never
-///   written to a file another local principal could read.
+///   inside a private staging directory whose owner-only ACL it inherits at
+///   creation (Windows), so it is never openable by another local principal,
+///   not even while empty. (Restricting a file *after* creating it is not
+///   enough on Windows: access is checked when a handle is opened, so a
+///   handle grabbed during that gap keeps working after the ACL changes.)
 /// - **No stale-descriptor exposure on overwrite.** Replacing an existing
 ///   `path` is a `rename`, not an in-place write: a file descriptor another
 ///   process opened against the old `path` before the rename keeps pointing
 ///   at the old (now-unlinked) inode and its old contents, never observing
 ///   the new secret.
-pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        write_private_file_windows(path, contents)
+    }
+    #[cfg(not(windows))]
+    {
+        write_private_file_portable(path, contents)
+    }
+}
+
+#[cfg(not(windows))]
+fn write_private_file_portable(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let tmp_path = sibling_temp_path(path)?;
@@ -71,7 +88,7 @@ fn fsync_parent_dir(path: &Path) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn fsync_parent_dir(_path: &Path) {}
 
 /// Creates `path` for writing with its final owner-only permissions already
@@ -86,16 +103,47 @@ fn create_restricted(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Windows: stage the file in a private directory so it is owner-only from
+/// the moment it exists.
+///
+/// 1. Create a randomly named sibling directory and give it a single,
+///    inheritable OWNER RIGHTS ACE. It is empty, so nothing can leak before
+///    the ACL applies (a principal who sneaks a file of its own in there
+///    first gains nothing: ours is created with `create_new` under a fresh
+///    name and inherits the restricted ACL regardless).
+/// 2. Create, fill and fsync the file inside it: it inherits the owner-only
+///    ACL at creation, so no other principal can ever open a handle to it.
+/// 3. Rename it into place. A same-volume rename keeps the file's security
+///    descriptor, and the staging directory is a sibling, so it is always
+///    the same volume.
+/// 4. Replace the inherited ACE with an explicit, protected one, so the key
+///    stays owner-only even if its new parent's ACL is later re-propagated.
 #[cfg(windows)]
-fn create_restricted(path: &Path) -> std::io::Result<std::fs::File> {
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    // The file is empty at this point, so there is nothing sensitive for a
-    // permissive ACL to expose in the brief window before this call returns.
-    restrict_to_owner(path)?;
-    Ok(f)
+fn write_private_file_windows(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let staging = sibling_temp_path(path)?;
+    std::fs::create_dir(&staging)?;
+    let inner = staging.join("pqfile-secret");
+    let result = (|| -> std::io::Result<()> {
+        run_icacls(
+            &staging,
+            &["/inheritance:r", "/grant:r", "*S-1-3-4:(OI)(CI)F"],
+        )?;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&inner)?;
+            f.write_all(contents)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&inner, path)?;
+        restrict_to_owner(path)
+    })();
+    let _ = std::fs::remove_file(&inner);
+    let _ = std::fs::remove_dir(&staging);
+    result
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -108,16 +156,22 @@ fn create_restricted(path: &Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(windows)]
 fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
     // Strip all inherited ACEs and leave a single ACE granting full control to
     // OWNER RIGHTS (well-known SID S-1-3-4, resolves to whoever owns the file):
-    // the closest Windows equivalent of chmod 0600. icacls ships with every
-    // supported Windows version. CREATE_NO_WINDOW stops a console window from
-    // flashing when this runs from the desktop GUI.
+    // the closest Windows equivalent of chmod 0600.
+    run_icacls(path, &["/inheritance:r", "/grant:r", "*S-1-3-4:F"])
+}
+
+/// Runs `icacls <path> <args>` (ships with every supported Windows version).
+/// CREATE_NO_WINDOW stops a console window from flashing when this runs from
+/// the desktop GUI.
+#[cfg(windows)]
+fn run_icacls(path: &Path, args: &[&str]) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new("icacls")
         .arg(path)
-        .args(["/inheritance:r", "/grant:r", "*S-1-3-4:F"])
+        .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
@@ -225,5 +279,45 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("secret.pem")]);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn acl_listing(path: &Path) -> String {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    #[test]
+    fn write_private_file_leaves_one_explicit_owner_ace_and_no_staging_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("privkey.pem");
+        write_private_file(&path, b"top secret").unwrap();
+        // Overwrite too: the replace path must end up the same way.
+        write_private_file(&path, b"newer secret").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer secret");
+
+        let listing = acl_listing(&path);
+        assert_eq!(
+            listing.matches(":(").count(),
+            1,
+            "expected one ACE: {listing}"
+        );
+        assert!(
+            !listing.contains("(I)"),
+            "ACE must be explicit, not inherited: {listing}"
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("privkey.pem")]);
     }
 }

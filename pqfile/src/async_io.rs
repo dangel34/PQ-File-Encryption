@@ -13,12 +13,20 @@
 ///
 /// # Memory note
 ///
-/// The current implementation buffers the entire plaintext (or ciphertext) in
-/// memory before performing crypto. This is safe for files up to
-/// `crate::format::MAX_ORIGINAL_SIZE` (1 TiB) but is unsuitable for files
-/// exceeding available RAM. Inputs larger than `MAX_ORIGINAL_SIZE` are rejected
-/// with `EncryptionFailure` / `DecryptionFailure` before any allocation occurs.
-/// A fully streaming implementation is planned for a future release.
+/// [`encrypt_stream_async`], [`decrypt_stream_async`] and [`AsyncPqfWriter`]
+/// buffer the entire plaintext (or ciphertext) in memory before performing
+/// crypto, capped at `crate::format::MAX_ORIGINAL_SIZE` (1 TiB). That buys
+/// all-or-nothing output (the writer sees nothing unless the whole file
+/// authenticates), but it means a peer can make the process buffer as much
+/// as it is willing to send. **For untrusted input in a server or proxy**,
+/// use one of:
+///
+/// - [`decrypt_stream_async_with_limit`]: same all-or-nothing behaviour,
+///   with a caller-chosen ciphertext size cap;
+/// - [`decrypt_stream_async_incremental`]: bounded memory regardless of file
+///   size, releasing each chunk as soon as it authenticates (the same
+///   semantics as the synchronous [`crate::decrypt::decrypt_stream`]).
+///   Requires a Tokio runtime.
 ///
 /// Additionally, `poll_shutdown` on [`AsyncPqfWriter`] runs synchronous
 /// KEM encapsulation and AEAD encryption on the calling tokio executor thread.
@@ -126,6 +134,10 @@ where
 ///     .unwrap();
 /// # }
 /// ```
+///
+/// Buffers the whole ciphertext (up to `MAX_ORIGINAL_SIZE` plus 1 MiB) before
+/// decrypting; see the module-level memory note. For untrusted input prefer
+/// [`decrypt_stream_async_with_limit`] or [`decrypt_stream_async_incremental`].
 #[must_use = "decryption result must be checked"]
 pub async fn decrypt_stream_async<R, W>(
     privkey_pem: &str,
@@ -137,23 +149,47 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // Buffer the full ciphertext then delegate to sync decrypt. The read is capped
-    // so a peer that keeps sending bytes (this API is documented for use in async
-    // servers/proxies, i.e. potentially attacker-controlled input) cannot force an
-    // unbounded allocation before the size check below runs.
     const MAX_CT_LEN: u64 = crate::format::MAX_ORIGINAL_SIZE + (1 << 20);
-    let mut ct_reader = tokio::io::BufReader::new(reader).take(MAX_CT_LEN + 1);
+    decrypt_stream_async_with_limit(privkey_pem, reader, writer, passphrase, MAX_CT_LEN).await
+}
+
+/// Like [`decrypt_stream_async`], but rejects any ciphertext longer than
+/// `max_ciphertext_len` bytes before buffering more than that.
+///
+/// Keeps the all-or-nothing behaviour: plaintext is written to `writer` only
+/// after the entire file has authenticated. Peak memory is about
+/// `2 * max_ciphertext_len`, so pick the cap from what your service actually
+/// accepts (an upload size limit, say), not from the format's 1 TiB ceiling.
+/// Over-limit input fails with [`PqfileError::DecryptionFailure`].
+#[must_use = "decryption result must be checked"]
+pub async fn decrypt_stream_async_with_limit<R, W>(
+    privkey_pem: &str,
+    reader: R,
+    writer: &mut W,
+    passphrase: Option<&str>,
+    max_ciphertext_len: u64,
+) -> Result<(), PqfileError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // The read is capped so a peer that keeps sending bytes cannot force an
+    // allocation past the caller's limit before the size check runs.
+    let mut ct_reader =
+        tokio::io::BufReader::new(reader).take(max_ciphertext_len.saturating_add(1));
     let mut ct = Vec::new();
     ct_reader
         .read_to_end(&mut ct)
         .await
         .map_err(PqfileError::Io)?;
-    // Ciphertext is always slightly larger than plaintext; reject absurdly large inputs.
-    if ct.len() as u64 > MAX_CT_LEN {
+    if ct.len() as u64 > max_ciphertext_len {
         return Err(PqfileError::DecryptionFailure);
     }
 
-    let mut plaintext = Zeroizing::new(Vec::new());
+    // Plaintext is never longer than the ciphertext for uncompressed formats,
+    // so pre-sizing means the Zeroizing buffer normally never reallocates
+    // (a reallocation would free an unzeroized copy of the plaintext).
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(ct.len()));
     decrypt::decrypt_stream(privkey_pem, &mut ct.as_slice(), &mut *plaintext, passphrase)?;
 
     writer
@@ -162,6 +198,133 @@ where
         .map_err(PqfileError::Io)?;
     writer.flush().await.map_err(PqfileError::Io)?;
     Ok(())
+}
+
+/// Channel depth between the async side and the blocking decryptor. Peak
+/// memory is roughly `2 * (INCREMENTAL_DEPTH + 1)` chunks, independent of file size.
+const INCREMENTAL_DEPTH: usize = 4;
+const INCREMENTAL_READ_LEN: usize = 64 * 1024;
+
+/// Blocking `Read` over ciphertext pieces sent from the async side.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.blocking_recv() {
+                Some(next) => {
+                    self.buf = next;
+                    self.pos = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Blocking `Write` that hands each authenticated plaintext chunk to the async side.
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Zeroizing<Vec<u8>>>,
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tx
+            .blocking_send(Zeroizing::new(buf.to_vec()))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "output closed"))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Async decryption with bounded memory, for untrusted input of any size.
+///
+/// Runs the synchronous decryptor on Tokio's blocking pool, feeding it from
+/// `reader` and forwarding output to `writer` through small bounded
+/// channels, so memory stays at a few chunks no matter how large the file
+/// (or how much a hostile peer sends). `reader` stays on the calling task, so
+/// it needs no `Send` or `'static` bound.
+///
+/// **Output semantics differ from [`decrypt_stream_async`]**: like the
+/// synchronous [`crate::decrypt::decrypt_stream`], each chunk is written to
+/// `writer` as soon as it authenticates. Every byte written is authentic,
+/// but if a later chunk fails (tampering, truncation) the call returns an
+/// error after `writer` has already received the authentic prefix. Treat the
+/// output as untrusted until this returns `Ok`, e.g. by writing to a temporary
+/// location and committing on success.
+///
+/// # Panics
+///
+/// Must be called from within a Tokio runtime (it uses
+/// `tokio::task::spawn_blocking`).
+#[must_use = "decryption result must be checked"]
+pub async fn decrypt_stream_async_incremental<R, W>(
+    privkey_pem: &str,
+    mut reader: R,
+    writer: &mut W,
+    passphrase: Option<&str>,
+) -> Result<(), PqfileError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(INCREMENTAL_DEPTH);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(INCREMENTAL_DEPTH);
+    let key = Zeroizing::new(privkey_pem.to_owned());
+    let pass = passphrase.map(|p| Zeroizing::new(p.to_owned()));
+
+    let task = tokio::task::spawn_blocking(move || {
+        let mut r = ChannelReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut w = ChannelWriter { tx: out_tx };
+        decrypt::decrypt_stream(&key, &mut r, &mut w, pass.as_deref().map(|p| p.as_str()))
+    });
+
+    // Pump input and drain output concurrently: if either side waited on the
+    // other's channel alone, a full channel could deadlock.
+    let pump = async move {
+        let mut buf = vec![0u8; INCREMENTAL_READ_LEN];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            if in_tx.send(buf[..n].to_vec()).await.is_err() {
+                // The decryptor stopped early (it failed, or ignores trailing
+                // data); its own result says which.
+                return Ok(());
+            }
+        }
+    };
+    let drain = async {
+        while let Some(chunk) = out_rx.recv().await {
+            writer.write_all(&chunk).await?;
+        }
+        writer.flush().await
+    };
+    let (pumped, drained) = tokio::join!(pump, drain);
+
+    let decrypted = task
+        .await
+        .map_err(|_| PqfileError::Io(std::io::Error::other("pqfile decrypt task panicked")))?;
+    // An I/O failure on our side explains a downstream decrypt error (e.g. a
+    // reader error looks like truncation to the decryptor), so report it first.
+    pumped.map_err(PqfileError::Io)?;
+    drained.map_err(PqfileError::Io)?;
+    decrypted
 }
 
 // ── AsyncPqfWriter ────────────────────────────────────────────────────────
@@ -393,6 +556,74 @@ mod tests {
     use super::*;
     use crate::format::CHUNK_SIZE;
     use crate::keygen::keygen_bytes;
+
+    async fn encrypt_fixture(len: usize) -> (String, Vec<u8>, Vec<u8>) {
+        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let plaintext: Vec<u8> = (0u8..=255).cycle().take(len).collect();
+        let mut ct = Vec::new();
+        encrypt_stream_async(
+            &pub_pem,
+            plaintext.len() as u64,
+            CHUNK_SIZE,
+            &mut plaintext.as_slice(),
+            &mut ct,
+        )
+        .await
+        .unwrap();
+        (priv_pem, plaintext, ct)
+    }
+
+    #[tokio::test]
+    async fn incremental_roundtrip_multi_chunk() {
+        let (priv_pem, plaintext, ct) = encrypt_fixture(CHUNK_SIZE * 9 + 123).await;
+        let mut out = Vec::new();
+        decrypt_stream_async_incremental(&priv_pem, ct.as_slice(), &mut out, None)
+            .await
+            .unwrap();
+        assert_eq!(out, plaintext);
+    }
+
+    #[tokio::test]
+    async fn incremental_rejects_tamper_and_truncation() {
+        let (priv_pem, plaintext, ct) = encrypt_fixture(CHUNK_SIZE * 3 + 5).await;
+
+        let mut tampered = ct.clone();
+        let last = tampered.len() - 10;
+        tampered[last] ^= 1;
+        let mut out = Vec::new();
+        assert!(
+            decrypt_stream_async_incremental(&priv_pem, tampered.as_slice(), &mut out, None)
+                .await
+                .is_err()
+        );
+        // Only whole authenticated chunks may have been released.
+        assert_eq!(out.len() % CHUNK_SIZE, 0);
+        assert_eq!(out[..], plaintext[..out.len()]);
+
+        let truncated = &ct[..ct.len() - CHUNK_SIZE];
+        let mut out = Vec::new();
+        assert!(
+            decrypt_stream_async_incremental(&priv_pem, truncated, &mut out, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn with_limit_rejects_oversized_ciphertext_without_output() {
+        let (priv_pem, plaintext, ct) = encrypt_fixture(10_000).await;
+        let mut out = Vec::new();
+        let err = decrypt_stream_async_with_limit(&priv_pem, ct.as_slice(), &mut out, None, 4096)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PqfileError::DecryptionFailure));
+        assert!(out.is_empty());
+
+        decrypt_stream_async_with_limit(&priv_pem, ct.as_slice(), &mut out, None, ct.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(out, plaintext);
+    }
 
     #[tokio::test]
     async fn async_roundtrip_small() {

@@ -65,19 +65,6 @@ impl AuditTarget {
         }))
     }
 
-    fn chainhash_path(&self) -> PathBuf {
-        let mut s = self.log_path.as_os_str().to_owned();
-        s.push(".chainhash");
-        PathBuf::from(s)
-    }
-
-    fn read_tip(&self) -> [u8; 32] {
-        std::fs::read(self.chainhash_path())
-            .ok()
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-            .unwrap_or([0u8; 32])
-    }
-
     /// Appends one event, fingerprinting `file_bytes` directly - already in
     /// memory here, unlike the CLI's file-based flow, so no reread is
     /// needed. A logging failure is returned as a plain `String` (this
@@ -89,34 +76,23 @@ impl AuditTarget {
         file_bytes: &[u8],
         key_fingerprint: &str,
     ) -> Result<(), String> {
-        let prev_hash = self.read_tip();
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let file_fingerprint = *blake3::hash(file_bytes).as_bytes();
-        let (entry, new_tip) = pqfile::audit::build_entry(
-            prev_hash,
-            timestamp,
-            command,
-            file_fingerprint,
-            key_fingerprint,
-            &self.operator_sk_pem,
-            self.operator_sk_passphrase.as_deref().map(|z| z.as_str()),
-            &self.auditor_pubkey_pem,
-        )
-        .map_err(|e| e.to_string())?;
-
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .map_err(|e| e.to_string())?;
-        f.write_all(&entry).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-
-        std::fs::write(self.chainhash_path(), new_tip).map_err(|e| e.to_string())?;
-        Ok(())
+        pqfile::audit::append_to_file(&self.log_path, |prev_hash| {
+            pqfile::audit::build_entry(
+                prev_hash,
+                timestamp,
+                command,
+                file_fingerprint,
+                key_fingerprint,
+                &self.operator_sk_pem,
+                self.operator_sk_passphrase.as_deref().map(|z| z.as_str()),
+                &self.auditor_pubkey_pem,
+            )
+        })
+        .map_err(|e| e.to_string())
     }
 }

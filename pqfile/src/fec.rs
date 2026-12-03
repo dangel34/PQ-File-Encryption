@@ -101,12 +101,17 @@ fn read_sidecar_header<P: Read>(parity: &mut P) -> Result<SidecarHeader, PqfileE
         )));
     }
     let original_len = u64::from_le_bytes(header[5..13].try_into().expect("8 bytes"));
-    let ecc_len = header[13] as usize;
-    let data_block_len = u32::from_le_bytes(header[14..18].try_into().expect("4 bytes")) as usize;
+    // Version 1 sidecars are only ever written with ECC_LEN / DATA_BLOCK_LEN
+    // (see `generate_sidecar`), so those are the only valid values. The
+    // header has no integrity protection of its own, so any other stored
+    // value is header bit rot - exactly what this feature exists to survive -
+    // and is decoded with the fixed v1 parameters instead of being trusted.
+    // Trusting it would let one flipped bit trip the `reed-solomon` crate's
+    // `msg.len() < 256` assertion (a panic) or size a multi-GiB block buffer.
     Ok(SidecarHeader {
         original_len,
-        ecc_len,
-        data_block_len,
+        ecc_len: ECC_LEN,
+        data_block_len: DATA_BLOCK_LEN,
     })
 }
 
@@ -211,6 +216,25 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, original);
+    }
+
+    #[test]
+    fn corrupted_header_parameters_are_ignored_not_trusted() {
+        let original: Vec<u8> = (0u8..=255).cycle().take(DATA_BLOCK_LEN * 3 + 11).collect();
+        let clean = generate_sidecar(&mut original.as_slice()).unwrap();
+        let mut corrupted = original.clone();
+        corrupted[5] ^= 0xFF;
+        // ecc_len 255 / data_block_len 300 / data_block_len ~2 GiB used to
+        // panic inside reed-solomon or allocate a huge block buffer.
+        for patch in [(13usize, 0xFFu8), (14, 0x2C), (15, 0x01), (17, 0x80)] {
+            let mut sidecar = clean.clone();
+            sidecar[patch.0] = patch.1;
+            let mut reader =
+                FecRepairReader::new(corrupted.as_slice(), sidecar.as_slice()).unwrap();
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).unwrap();
+            assert_eq!(out, original, "patch {patch:?}");
+        }
     }
 
     #[test]

@@ -2841,6 +2841,30 @@ fn archive_recursive_roundtrip() {
         fs::read(out.join("root").join("sub").join("c.pqf")).unwrap(),
         b"not actually encrypted"
     );
+
+    // Extracting again over existing files needs --force (entry names are
+    // sender-chosen, so silently replacing files is not acceptable).
+    fs::write(out.join("root").join("a.txt"), b"edited locally").unwrap();
+    let extract_again = |force: bool| {
+        let mut cmd = std::process::Command::new(bin());
+        cmd.args(["extract", "-k", privkey.to_str().unwrap()])
+            .args(["-o", out.to_str().unwrap()]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.arg(archive.to_str().unwrap())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!extract_again(false), "extract must refuse to overwrite");
+    assert_eq!(
+        fs::read(out.join("root").join("a.txt")).unwrap(),
+        b"edited locally"
+    );
+    assert!(extract_again(true), "extract --force failed");
+    assert_eq!(fs::read(out.join("root").join("a.txt")).unwrap(), b"alpha");
 }
 
 #[test]

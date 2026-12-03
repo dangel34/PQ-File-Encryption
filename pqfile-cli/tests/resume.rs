@@ -277,3 +277,92 @@ fn decrypt_resume_continues_a_partial_output() {
     assert!(status.success(), "decrypt --resume failed");
     assert_eq!(fs::read(&recovered).unwrap(), plaintext);
 }
+
+/// Keygen + encrypt helper for the decrypt-side tests below. Returns
+/// `(privkey, pqf, plaintext)`.
+fn encrypted_fixture(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+    let plaintext: Vec<u8> = (0u8..=255).cycle().take(CHUNK * 4 + 7).collect();
+    let input = dir.join("secret.txt");
+    fs::write(&input, &plaintext).unwrap();
+    let ok = std::process::Command::new(bin())
+        .args(["keygen", "--out", dir.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "keygen failed");
+    let pqf = dir.join("secret.pqf");
+    let ok = std::process::Command::new(bin())
+        .args([
+            "encrypt",
+            "-r",
+            dir.join("pubkey.pem").to_str().unwrap(),
+            "-o",
+            pqf.to_str().unwrap(),
+            "--chunk-size",
+            &CHUNK.to_string(),
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "encrypt failed");
+    (dir.join("privkey.pem"), pqf, plaintext)
+}
+
+fn run_resume(
+    privkey: &std::path::Path,
+    pqf: &std::path::Path,
+    out: &std::path::Path,
+    force: bool,
+) -> bool {
+    let mut args = vec![
+        "decrypt".to_owned(),
+        "-k".to_owned(),
+        privkey.to_str().unwrap().to_owned(),
+        "-o".to_owned(),
+        out.to_str().unwrap().to_owned(),
+        "--resume".to_owned(),
+    ];
+    if force {
+        args.push("--force".to_owned());
+    }
+    args.push(pqf.to_str().unwrap().to_owned());
+    std::process::Command::new(bin())
+        .args(&args)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn decrypt_resume_rewrites_a_prefix_that_does_not_match() {
+    let tmp = TempDir::new().unwrap();
+    let (privkey, pqf, plaintext) = encrypted_fixture(tmp.path());
+
+    // Three chunks' worth of output whose second chunk is wrong: the length
+    // alone says "three chunks done", but only the first may be kept.
+    let out = tmp.path().join("recovered.txt");
+    let mut partial = plaintext[..CHUNK * 3].to_vec();
+    partial[CHUNK + 5] ^= 0xFF;
+    fs::write(&out, &partial).unwrap();
+
+    assert!(run_resume(&privkey, &pqf, &out, false));
+    assert_eq!(fs::read(&out).unwrap(), plaintext);
+}
+
+#[test]
+fn decrypt_resume_refuses_unrelated_existing_file_without_force() {
+    let tmp = TempDir::new().unwrap();
+    let (privkey, pqf, plaintext) = encrypted_fixture(tmp.path());
+
+    let out = tmp.path().join("report.pdf");
+    let unrelated = vec![b'Z'; CHUNK * 3];
+    fs::write(&out, &unrelated).unwrap();
+
+    assert!(!run_resume(&privkey, &pqf, &out, false));
+    assert_eq!(fs::read(&out).unwrap(), unrelated, "file must be untouched");
+
+    assert!(run_resume(&privkey, &pqf, &out, true));
+    assert_eq!(fs::read(&out).unwrap(), plaintext);
+}

@@ -29,6 +29,22 @@ fn map_err(e: pqfile::PqfileError) -> Error {
     Error::new(Status::GenericFailure, format!("{e} (code {code})"))
 }
 
+/// Runs a task body, turning a Rust panic into a rejected `Promise`.
+///
+/// napi-rs runs `Task::compute` from an `extern "C"` libuv callback with no
+/// unwind guard, so a panic anywhere below it (for example while parsing
+/// attacker-supplied ciphertext) would abort the whole Node process instead
+/// of failing one call. PyO3 and uniffi already catch panics at their FFI
+/// boundary; this gives the Node binding the same behaviour.
+fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(Error::new(
+            Status::GenericFailure,
+            "internal error: pqfile panicked (this is a bug; please report it)",
+        ))
+    })
+}
+
 /// A generated ML-KEM (or hybrid X25519+ML-KEM) key pair, PEM-encoded.
 #[napi(object)]
 pub struct KeyPair {
@@ -38,7 +54,10 @@ pub struct KeyPair {
 
 impl From<(String, String)> for KeyPair {
     fn from((public_key, private_key): (String, String)) -> Self {
-        KeyPair { public_key, private_key }
+        KeyPair {
+            public_key,
+            private_key,
+        }
     }
 }
 
@@ -52,7 +71,9 @@ impl Task for KeygenTask {
     type JsValue = KeyPair;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        pqfile::keygen::keygen_bytes(self.level, self.passphrase.as_deref()).map_err(map_err)
+        guarded(|| {
+            pqfile::keygen::keygen_bytes(self.level, self.passphrase.as_deref()).map_err(map_err)
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -79,7 +100,9 @@ impl Task for KeygenHybridTask {
     type JsValue = KeyPair;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        pqfile::keygen::keygen_bytes_hybrid_768(self.passphrase.as_deref()).map_err(map_err)
+        guarded(|| {
+            pqfile::keygen::keygen_bytes_hybrid_768(self.passphrase.as_deref()).map_err(map_err)
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -103,16 +126,18 @@ impl Task for EncryptBytesTask {
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let mut output = Vec::new();
-        pqfile::encrypt::encrypt_stream(
-            &self.pubkey_pem,
-            self.plaintext.len() as u64,
-            pqfile::CHUNK_SIZE,
-            &mut Cursor::new(&self.plaintext),
-            &mut output,
-        )
-        .map_err(map_err)?;
-        Ok(output)
+        guarded(|| {
+            let mut output = Vec::new();
+            pqfile::encrypt::encrypt_stream(
+                &self.pubkey_pem,
+                self.plaintext.len() as u64,
+                pqfile::CHUNK_SIZE,
+                &mut Cursor::new(&self.plaintext),
+                &mut output,
+            )
+            .map_err(map_err)?;
+            Ok(output)
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -141,15 +166,17 @@ impl Task for DecryptBytesTask {
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let mut output = Vec::new();
-        pqfile::decrypt::decrypt_stream(
-            &self.privkey_pem,
-            &mut Cursor::new(&self.ciphertext),
-            &mut output,
-            self.passphrase.as_deref(),
-        )
-        .map_err(map_err)?;
-        Ok(output)
+        guarded(|| {
+            let mut output = Vec::new();
+            pqfile::decrypt::decrypt_stream(
+                &self.privkey_pem,
+                &mut Cursor::new(&self.ciphertext),
+                &mut output,
+                self.passphrase.as_deref(),
+            )
+            .map_err(map_err)?;
+            Ok(output)
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -183,22 +210,24 @@ impl Task for EncryptFileTask {
     type JsValue = ();
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let run = || -> std::result::Result<(), pqfile::PqfileError> {
-            let input = File::open(&self.input_path)?;
-            let original_size = input.metadata()?.len();
-            let mut reader = BufReader::new(input);
-            let mut writer = AtomicFileWriter::new(self.output_path.as_ref())?;
-            pqfile::encrypt::encrypt_stream(
-                &self.pubkey_pem,
-                original_size,
-                pqfile::CHUNK_SIZE,
-                &mut reader,
-                &mut writer,
-            )?;
-            writer.commit()?;
-            Ok(())
-        };
-        run().map_err(map_err)
+        guarded(|| {
+            let run = || -> std::result::Result<(), pqfile::PqfileError> {
+                let input = File::open(&self.input_path)?;
+                let original_size = input.metadata()?.len();
+                let mut reader = BufReader::new(input);
+                let mut writer = AtomicFileWriter::new(self.output_path.as_ref())?;
+                pqfile::encrypt::encrypt_stream(
+                    &self.pubkey_pem,
+                    original_size,
+                    pqfile::CHUNK_SIZE,
+                    &mut reader,
+                    &mut writer,
+                )?;
+                writer.commit()?;
+                Ok(())
+            };
+            run().map_err(map_err)
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -233,19 +262,21 @@ impl Task for DecryptFileTask {
     type JsValue = ();
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let run = || -> std::result::Result<(), pqfile::PqfileError> {
-            let mut reader = BufReader::new(File::open(&self.input_path)?);
-            let mut writer = AtomicFileWriter::new(self.output_path.as_ref())?;
-            pqfile::decrypt::decrypt_stream(
-                &self.privkey_pem,
-                &mut reader,
-                &mut writer,
-                self.passphrase.as_deref(),
-            )?;
-            writer.commit()?;
-            Ok(())
-        };
-        run().map_err(map_err)
+        guarded(|| {
+            let run = || -> std::result::Result<(), pqfile::PqfileError> {
+                let mut reader = BufReader::new(File::open(&self.input_path)?);
+                let mut writer = AtomicFileWriter::new(self.output_path.as_ref())?;
+                pqfile::decrypt::decrypt_stream(
+                    &self.privkey_pem,
+                    &mut reader,
+                    &mut writer,
+                    self.passphrase.as_deref(),
+                )?;
+                writer.commit()?;
+                Ok(())
+            };
+            run().map_err(map_err)
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {

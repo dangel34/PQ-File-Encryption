@@ -1,7 +1,7 @@
 //! Checkpointed resume support for interrupted single-recipient encryption.
 //!
 //! An interrupted `encrypt` of a very large file otherwise has to restart
-//! from byte zero. [`ResumeCheckpoint`] is a small, serializable snapshot of
+//! from byte zero. [`ResumeCheckpoint`](crate::resume::ResumeCheckpoint) is a small, serializable snapshot of
 //! an in-progress [`crate::writer::PqfWriter`]'s state - the committed chunk
 //! count, a BLAKE3 hash of the plaintext already consumed, and the session
 //! key itself - that lets [`crate::writer::PqfWriter::resume`] pick up
@@ -22,7 +22,7 @@
 //! protect it with, since the whole point is resuming without repeating the
 //! KEM encapsulation. This is a real, if bounded, new risk: whoever can read
 //! the checkpoint file can decrypt whatever has already been written, no
-//! recipient private key required. Callers MUST persist [`ResumeCheckpoint`]
+//! recipient private key required. Callers MUST persist [`ResumeCheckpoint`](crate::resume::ResumeCheckpoint)
 //! bytes to a file with owner-only permissions (mirroring how every other
 //! key-material file in this crate is written) and delete it immediately on
 //! successful completion. The residual exposure is bounded by "attacker
@@ -147,7 +147,7 @@ impl ResumeCheckpoint {
 }
 
 /// The subset of a v3/v5 `.pqf` header's fields needed to resume encryption,
-/// without exposing the crate-internal [`PqfHeader`] type.
+/// without exposing the crate-internal `PqfHeader` type.
 pub struct ResumeHeaderInfo {
     version: u8,
     nonce: [u8; NONCE_LEN],

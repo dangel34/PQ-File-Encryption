@@ -79,7 +79,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable # zizmor: ignore[ref-version-mismatch]
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -93,7 +93,7 @@ jobs:
       # provenance-attested binaries (zizmor cache-poisoning). Releases are
       # rare enough that a cold build is an acceptable price.
       - name: Install cargo-auditable
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-auditable
 
@@ -166,7 +166,7 @@ jobs:
       # binary from the steps above is what actually ships.
       - name: Install cargo-deb and cargo-generate-rpm
         if: matrix.os == 'ubuntu-latest'
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deb,cargo-generate-rpm
 
@@ -318,14 +318,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable # zizmor: ignore[ref-version-mismatch]
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
+      # Exact trunk version, not `latest`: this builds the WASM bundle that is
+      # then SLSA-attested and cosign-signed, so the tool must not change
+      # underneath a release without a reviewed commit.
       - uses: jetli/trunk-action@1346cc09eace4beb84e403e199a471346d4684c9 # v0.5.1
         with:
-          version: latest
+          version: v0.22.2
 
       - name: Install binaryen (wasm-opt) and brotli
         run: sudo apt-get install -y binaryen brotli
@@ -377,7 +380,7 @@ jobs:
           sha256sum ./* | sort > checksums.txt
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # SLSA build provenance: records which workflow, commit, and runner
       # produced each artifact, verifiable with `gh attestation verify <file>
@@ -399,16 +402,16 @@ jobs:
         # tarball pulled from the release. Manual verification uses the same
         # command: cosign verify-blob \
         #   --bundle artifacts/checksums.txt.bundle \
-        #   --certificate-identity-regexp 'https://github.com/dangel34/.*' \
+        #   --certificate-identity "https://github.com/dangel34/PQ-File-Encryption/.github/workflows/release.yml@refs/tags/<TAG>" \
         #   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
         #   artifacts/checksums.txt
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable # zizmor: ignore[ref-version-mismatch]
         with:
           toolchain: stable
 
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-cyclonedx
 

@@ -5,8 +5,8 @@ use crate::colors::{
 use crate::types::ShamirSubTab;
 use crate::types::{OpStatus, Tab};
 use crate::widgets::{
-    card, file_row, passphrase_row, pick_files, save_result, scrollable_list, section_label,
-    seg_tabs, show_status, tab_heading_help,
+    card, file_row, passphrase_row, pick_files, save_result, save_result_private, scrollable_list,
+    section_label, seg_tabs, show_status, tab_heading_help,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use pqfile::shamir;
@@ -210,7 +210,7 @@ impl PqfileApp {
                     };
                     #[cfg(target_arch = "wasm32")]
                     let native_path: Option<std::path::PathBuf> = None;
-                    match save_result(
+                    match save_result_private(
                         &filename,
                         pem_str.as_bytes(),
                         native_path,
@@ -385,7 +385,7 @@ impl PqfileApp {
                     pub_path,
                     self.settings.confirm_overwrite,
                 );
-                let priv_status = save_result(
+                let priv_status = save_result_private(
                     &priv_name,
                     priv_pem.as_bytes(),
                     priv_path,

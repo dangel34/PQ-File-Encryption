@@ -5,7 +5,8 @@
 cd "$SRC/pqfile"
 
 # Build all fuzz targets.
-for target in fuzz_header_read fuzz_decrypt_bytes fuzz_pem_parsing; do
+for target in fuzz_header_read fuzz_decrypt_bytes fuzz_pem_parsing fuzz_exhume \
+    fuzz_cert fuzz_fec_repair fuzz_resume_checkpoint fuzz_recipient_and_shares; do
     cargo fuzz build "$target" \
         --fuzz-dir fuzz \
         -O \

@@ -5,7 +5,6 @@ edition = "2021"
 description = "Command-line interface for the pqfile quantum-resistant encryption library"
 license = "MIT"
 repository = "https://github.com/dangel34/PQ-File-Encryption"
-homepage = "https://github.com/dangel34/PQ-File-Encryption"
 autobins = false
 
 [[bin]]
@@ -19,7 +18,7 @@ clap_complete = "4"
 clap_mangen   = "0.3"
 # Terminal QR rendering for `keygen --qr` / `fingerprint --qr` (unicode renderer
 # only; no image/svg features).
-qrcode        = { version = "0.14", default-features = false }
+qrcode        = { version = "0.15", default-features = false }
 rayon         = "1"
 rpassword     = "7"
 zeroize       = { version = "1", features = ["derive"] }
@@ -30,9 +29,8 @@ blake3        = "1"
 ctap-hid-fido2 = { version = "3.5", optional = true }
 # Random salt generation for `fido2-enroll`; optional alongside ctap-hid-fido2.
 getrandom      = { workspace = true, optional = true }
-# Already pulled in unconditionally via pqfile (JSON error codes); declared
-# directly here too so `check-update` can parse the GitHub API response.
-serde_json     = "1"
+# Parses the GitHub API response for `check-update`; optional alongside ureq.
+serde_json     = { version = "1", optional = true }
 # HTTP client for `check-update` only; optional so a default build stays
 # free of any network stack. Same `ureq` crate pqfile's own `tlock` feature
 # uses (still the only network-capable dependency in the workspace), reached
@@ -65,10 +63,11 @@ audit = ["pqfile/audit"]
 # compiled in - only in response to the explicit subcommand. Enabled for the
 # binaries in release.yml so real downloads have it; a plain `cargo build`
 # stays network-free.
-update-check = ["dep:ureq"]
+update-check = ["dep:ureq", "dep:serde_json"]
 
 [dev-dependencies]
 tempfile     = { workspace = true }
+serde_json   = "1"
 
 [package.metadata.deb]
 maintainer = "Derek <derek@nappi.work>"

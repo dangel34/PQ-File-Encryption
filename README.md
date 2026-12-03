@@ -627,9 +627,12 @@ pqfile extract bundle.pqf -k privkey.pem --list
 
 # Extract to a directory (default: current directory)
 pqfile extract bundle.pqf -k privkey.pem -o recovered/
+
+# Replace files that already exist in the output directory
+pqfile extract bundle.pqf -k privkey.pem -o recovered/ --force
 ```
 
-Archives use the PQFA format: a streaming authenticated payload where the plaintext is a structured entry sequence. Each entry stores the original relative path and file data. All AEAD authentication is verified before any file is written to disk. Path traversal attempts (entries containing `..`) are rejected. `--recursive` rejects symlinks and special files (devices, FIFOs, sockets) during the walk, and entry names that collide — including case-insensitively, which would overwrite each other when extracted on Windows or macOS — are rejected at pack time.
+Archives use the PQFA format: a streaming authenticated payload where the plaintext is a structured entry sequence. Each entry stores the original relative path and file data. Every chunk is authenticated before its bytes are written, but authentication is per chunk, not per archive: if a damaged or crafted archive fails partway through, the files extracted before that point stay on disk. Anyone with your public key can build an archive for you, so entry names are treated as untrusted. `extract` refuses to overwrite an existing file unless `--force` is given, never writes through a symlink in the output directory, and rejects archives with duplicate entry names. Path traversal attempts (entries containing `..`) are rejected. `--recursive` rejects symlinks and special files (devices, FIFOs, sockets) during the walk, and entry names that collide — including case-insensitively, which would overwrite each other when extracted on Windows or macOS — are rejected at pack time.
 
 ### Threshold key splitting (Shamir)
 

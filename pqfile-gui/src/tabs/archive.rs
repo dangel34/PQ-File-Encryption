@@ -361,11 +361,15 @@ impl PqfileApp {
             } else {
                 PathBuf::from(&self.settings.output_dir)
             };
-            match archive::extract(
+            // Entry names are sender-chosen, so honour the same
+            // "don't overwrite existing files" setting keygen uses; writes
+            // through symlinks are refused by the library either way.
+            match archive::extract_with_options(
                 &priv_pem,
                 Cursor::new(&data),
                 &out_dir,
                 passphrase.as_deref().map(String::as_str),
+                !self.settings.confirm_overwrite,
             ) {
                 Ok(paths) => {
                     self.extract_status = OpStatus::Ok(format!(

@@ -2,7 +2,8 @@ use crate::app::PqfileApp;
 use crate::colors::{c_accent, c_card, c_chrome, c_overlay, c_subtext, c_surface1};
 use crate::types::{OpStatus, StegoSubTab};
 use crate::widgets::{
-    card, file_row, passphrase_row, save_result, section_label, seg_tabs, show_status,
+    card, file_row, passphrase_row, save_result, save_result_private, section_label, seg_tabs,
+    show_status,
 };
 use eframe::egui::{self, RichText, Vec2};
 use pqfile::stego;
@@ -281,7 +282,7 @@ impl PqfileApp {
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
                 }
-                self.stego_exhume_status = save_result(
+                self.stego_exhume_status = save_result_private(
                     &out_name,
                     &recovered,
                     native_path,

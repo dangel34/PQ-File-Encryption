@@ -1,7 +1,7 @@
 //! `decrypt` and `check`: recipient-key, passphrase (v10), stealth, and
 //! time-locked (v11) decryption, plus `tlock round` (round-number lookup).
 
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use pqfile::decrypt;
@@ -45,7 +45,7 @@ pub(crate) fn run_decrypt(
                 "--resume is not supported with --tlock",
             )));
         }
-        return run_decrypt_resumable(key, no_config, &input, output.as_deref(), json);
+        return run_decrypt_resumable(key, no_config, &input, output.as_deref(), force, json);
     }
     // Merge config-file defaults for --audit-log/--audit-key/--audit-recipient
     // once, here, before any of the branches below - each of tlock/stealth/
@@ -193,11 +193,18 @@ pub(crate) fn run_decrypt(
 /// plain byte-length check can't distinguish "this chunk finished writing"
 /// from "the file happens to be a multiple of chunk_size for some other
 /// reason" the way `encrypt --resume`'s explicit tag-verification step can.
+///
+/// The existing prefix is never trusted on length alone: every chunk it
+/// claims to contain is re-decrypted and compared against the bytes on disk,
+/// and decryption resumes from the first chunk that does not match. If the
+/// output exists but not even its first chunk matches, it is an unrelated
+/// file, so it is only overwritten with `--force`.
 fn run_decrypt_resumable(
     key: Option<PathBuf>,
     no_config: bool,
     input: &str,
     output: Option<&str>,
+    force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
     if input == "-" {
@@ -230,7 +237,6 @@ fn run_decrypt_resumable(
     let already_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let safe_chunks =
         (already_bytes / chunk_size).min(u64::from(num_chunks.saturating_sub(1))) as u32;
-    let keep_bytes = u64::from(safe_chunks) * chunk_size;
 
     let mut out_file = std::fs::OpenOptions::new()
         .read(true)
@@ -238,12 +244,37 @@ fn run_decrypt_resumable(
         .create(true)
         .truncate(false)
         .open(&out_path)?;
+
+    // Verify the prefix chunk by chunk instead of trusting its length.
+    let mut verified_chunks: u32 = 0;
+    if safe_chunks > 0 {
+        let mut existing = zeroize::Zeroizing::new(vec![0u8; chunk_size as usize]);
+        out_file.seek(SeekFrom::Start(0)).map_err(PqfileError::Io)?;
+        for idx in 0..safe_chunks {
+            let pt = sd.read_chunk(idx)?;
+            let buf = &mut existing[..pt.len()];
+            out_file.read_exact(buf).map_err(PqfileError::Io)?;
+            if buf[..] != pt[..] {
+                break;
+            }
+            verified_chunks += 1;
+        }
+    }
+    if verified_chunks == 0 && already_bytes > 0 && !force {
+        return Err(PqfileError::OutputExists(out_path));
+    }
+    if verified_chunks < safe_chunks && !json {
+        eprintln!(
+            "  note: existing output matched only {verified_chunks} of {safe_chunks} chunks; rewriting from there"
+        );
+    }
+    let keep_bytes = u64::from(verified_chunks) * chunk_size;
     out_file.set_len(keep_bytes).map_err(PqfileError::Io)?;
     out_file
         .seek(SeekFrom::Start(keep_bytes))
         .map_err(PqfileError::Io)?;
 
-    for idx in safe_chunks..num_chunks {
+    for idx in verified_chunks..num_chunks {
         let pt = sd.read_chunk(idx)?;
         out_file.write_all(&pt).map_err(PqfileError::Io)?;
     }

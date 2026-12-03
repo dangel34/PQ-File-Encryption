@@ -170,6 +170,7 @@ pub(crate) fn run_extract(
     key: PathBuf,
     out: PathBuf,
     list_only: bool,
+    force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
     let privkey_pem = std::fs::read_to_string(&key)?;
@@ -205,7 +206,7 @@ pub(crate) fn run_extract(
     }
 
     std::fs::create_dir_all(&out)?;
-    let paths = archive::extract(&privkey_pem, reader, &out, pp_str)?;
+    let paths = archive::extract_with_options(&privkey_pem, reader, &out, pp_str, force)?;
 
     if json {
         let path_strs: Vec<String> = paths

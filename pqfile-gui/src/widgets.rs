@@ -718,73 +718,10 @@ pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Resu
 /// disk should call this instead of `atomic_write`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let pid = std::process::id();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-    tmp_name.push(format!(".{pid}-{ts}.tmp"));
-    let tmp = path.with_file_name(tmp_name);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut f = create_restricted(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()
-    })();
-    match write_result {
-        Ok(()) => std::fs::rename(&tmp, path),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
-/// Creates `path` for writing with its final owner-only permissions already
-/// in place, mirroring `pqfile::fsutil`'s internal helper of the same name
-/// (not reusable directly: that one is `pub(crate)` to the `pqfile` crate).
-#[cfg(all(not(target_arch = "wasm32"), unix))]
-fn create_restricted(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(all(not(target_arch = "wasm32"), windows))]
-fn create_restricted(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::process::CommandExt;
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", "*S-1-3-4:F"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()?;
-    if status.success() {
-        Ok(f)
-    } else {
-        Err(std::io::Error::other(format!(
-            "icacls exited with {status} while restricting '{}' to owner-only access",
-            path.display()
-        )))
-    }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), not(any(unix, windows))))]
-fn create_restricted(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    // One implementation for the whole workspace: on Windows the library's
+    // version stages the file in a private directory so it is owner-only
+    // from creation, which a create-then-icacls sequence can't guarantee.
+    pqfile::fsutil::write_private_file(path, data)
 }
 
 pub(crate) fn save_result(
@@ -792,6 +729,29 @@ pub(crate) fn save_result(
     data: &[u8],
     native_path: Option<std::path::PathBuf>,
     confirm_overwrite: bool,
+) -> OpStatus {
+    save_result_impl(filename, data, native_path, confirm_overwrite, false)
+}
+
+/// Like [`save_result`], but writes the file owner-only via
+/// [`atomic_write_private`]. Use for anything secret: private keys, Shamir
+/// shares, and recovered stego payloads (mirrors the CLI's
+/// `write_private_file`).
+pub(crate) fn save_result_private(
+    filename: &str,
+    data: &[u8],
+    native_path: Option<std::path::PathBuf>,
+    confirm_overwrite: bool,
+) -> OpStatus {
+    save_result_impl(filename, data, native_path, confirm_overwrite, true)
+}
+
+fn save_result_impl(
+    filename: &str,
+    data: &[u8],
+    native_path: Option<std::path::PathBuf>,
+    confirm_overwrite: bool,
+    private: bool,
 ) -> OpStatus {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -811,14 +771,19 @@ pub(crate) fn save_result(
                 }
             }
         }
-        match atomic_write(&path, data) {
+        let written = if private {
+            atomic_write_private(&path, data)
+        } else {
+            atomic_write(&path, data)
+        };
+        match written {
             Ok(()) => OpStatus::Ok(format!("Saved ->  {}", path.display())),
             Err(e) => OpStatus::Err(e.to_string()),
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (native_path, confirm_overwrite);
+        let _ = (native_path, confirm_overwrite, private);
         download_bytes(filename, data);
         OpStatus::Ok(format!("Downloaded: {filename}"))
     }

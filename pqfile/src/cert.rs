@@ -482,11 +482,14 @@ fn parse_fields(data: &[u8]) -> Result<(Certificate, usize), PqfileError> {
 }
 
 fn take<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], PqfileError> {
-    if *pos + len > data.len() {
-        return Err(PqfileError::InvalidPem("certificate truncated".into()));
-    }
-    let slice = &data[*pos..*pos + len];
-    *pos += len;
+    // checked_add: on 32-bit targets (wasm32) an attacker-chosen u32 length
+    // such as SIG_LEN = 0xFFFF_FFFF would otherwise wrap past the bounds check.
+    let end = pos
+        .checked_add(len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| PqfileError::InvalidPem("certificate truncated".into()))?;
+    let slice = &data[*pos..end];
+    *pos = end;
     Ok(slice)
 }
 
