@@ -10,8 +10,8 @@ resolver = "2"
 
 [workspace.dependencies]
 # Internal crates
-pqfile     = { path = "pqfile",     version = "4.3.5" }
-pqfile-gui = { path = "pqfile-gui", version = "4.3.5" }
+pqfile     = { path = "pqfile",     version = "4.4.0" }
+pqfile-gui = { path = "pqfile-gui", version = "4.4.0" }
 
 # Shared external dependencies
 eframe    = { version = "0.38", features = ["default_fonts"] }

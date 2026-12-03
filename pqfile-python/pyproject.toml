@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pqfile"
-version = "4.3.5"
+version = "4.4.0"
 description = "Quantum-resistant file encryption (ML-KEM, hybrid X25519+ML-KEM-768) - Python bindings"
 readme = "README.md"
 license = { text = "MIT" }

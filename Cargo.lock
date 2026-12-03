@@ -4633,7 +4633,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile-cli"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "blake3",
  "clap",
@@ -4698,7 +4698,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile-desktop"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "eframe",
  "pqfile-gui",
@@ -4707,7 +4707,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile-gui"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "blake3",
  "console_error_panic_hook",

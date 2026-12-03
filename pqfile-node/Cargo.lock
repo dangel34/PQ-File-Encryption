@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile-node"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "napi",
  "napi-build",

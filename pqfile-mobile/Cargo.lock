@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile-mobile"
-version = "4.3.5"
+version = "4.4.0"
 dependencies = [
  "pqfile",
  "tempfile",

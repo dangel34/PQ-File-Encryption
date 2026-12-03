@@ -4,7 +4,7 @@ All notable changes to pqfile are documented in this file. Versions follow seman
 
 ---
 
-## [Unreleased]
+## [4.4.0] - 2026-12-03
 
 ### Security fixes
 
