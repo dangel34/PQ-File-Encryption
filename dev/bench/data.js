@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1792505812937,
+  "lastUpdate": 1796328727117,
   "repoUrl": "https://github.com/dangel34/PQ-File-Encryption",
   "entries": {
     "Benchmark": [
@@ -6425,6 +6425,108 @@ window.BENCHMARK_DATA = {
             "name": "keygen",
             "value": 36790,
             "range": "± 170",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dma38091@protonmail.com",
+            "name": "dangel34",
+            "username": "dma38091"
+          },
+          "committer": {
+            "email": "dma38091@protonmail.com",
+            "name": "dangel34",
+            "username": "dma38091"
+          },
+          "distinct": true,
+          "id": "8c277ff3bbde06eb369526605578cdcd6ec0241a",
+          "message": "chore(deps): update dependencies and GitHub Actions configurations\n\n- Bumped several dependencies, including `accesskit` (0.25.1 to 0.25.2), `accesskit_atspi_common` (0.21.0 to 0.21.1), and others across the project.\n- Updated `eframe` from 0.37 to 0.38 to reflect changes in `egui`.\n- Refreshed GitHub Actions pins for `cargo-deny-action`, `rust-toolchain`, and `install-action` to their latest versions.\n- Addressed security advisories and improved documentation regarding file extraction and decryption processes.",
+          "timestamp": "2026-12-03T15:07:35-05:00",
+          "tree_id": "ccee52d7598dc10ef8291664a3f80cf55fb22a31",
+          "url": "https://github.com/dangel34/PQ-File-Encryption/commit/8c277ff3bbde06eb369526605578cdcd6ec0241a"
+        },
+        "date": 1796328726437,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "encrypt_bytes/1024",
+            "value": 70618,
+            "range": "± 404",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_bytes/1048576",
+            "value": 911791,
+            "range": "± 2550",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_bytes/104857600",
+            "value": 176278166,
+            "range": "± 3188901",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/1024",
+            "value": 139340,
+            "range": "± 570",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/1048576",
+            "value": 939265,
+            "range": "± 4264",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/104857600",
+            "value": 135051079,
+            "range": "± 1335589",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/1024",
+            "value": 73154,
+            "range": "± 305",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/1048576",
+            "value": 914405,
+            "range": "± 2661",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/104857600",
+            "value": 124330477,
+            "range": "± 645895",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/1024",
+            "value": 141820,
+            "range": "± 865",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/1048576",
+            "value": 985421,
+            "range": "± 3634",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/104857600",
+            "value": 122432664,
+            "range": "± 321070",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keygen",
+            "value": 59709,
+            "range": "± 214",
             "unit": "ns/iter"
           }
         ]
