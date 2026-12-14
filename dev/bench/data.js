@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796329672801,
+  "lastUpdate": 1797279410532,
   "repoUrl": "https://github.com/dangel34/PQ-File-Encryption",
   "entries": {
     "Benchmark": [
@@ -6629,6 +6629,108 @@ window.BENCHMARK_DATA = {
             "name": "keygen",
             "value": 90734,
             "range": "± 409",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dma38091@protonmail.com",
+            "name": "dangel34",
+            "username": "dma38091"
+          },
+          "committer": {
+            "email": "dma38091@protonmail.com",
+            "name": "dangel34",
+            "username": "dma38091"
+          },
+          "distinct": true,
+          "id": "f1df038921e1660bf1edc69e343996579e946fd4",
+          "message": "fix(pqfile): exclude proptest dependency for wasm32 targets\n\nWrap property tests in `secret_pem.rs` with `#[cfg(not(target_arch = \"wasm32\"))]` to fix building for WebAssembly.",
+          "timestamp": "2026-12-14T15:12:27-05:00",
+          "tree_id": "568e862cc3ea9db6ce1f4bd87a3751293d3ced1f",
+          "url": "https://github.com/dangel34/PQ-File-Encryption/commit/f1df038921e1660bf1edc69e343996579e946fd4"
+        },
+        "date": 1797279410106,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "encrypt_bytes/1024",
+            "value": 24321,
+            "range": "± 745",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_bytes/1048576",
+            "value": 910888,
+            "range": "± 17602",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_bytes/104857600",
+            "value": 177133966,
+            "range": "± 6683549",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/1024",
+            "value": 33102,
+            "range": "± 915",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/1048576",
+            "value": 895447,
+            "range": "± 60431",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/104857600",
+            "value": 130743470,
+            "range": "± 6888386",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/1024",
+            "value": 24974,
+            "range": "± 745",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/1048576",
+            "value": 904257,
+            "range": "± 16319",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/104857600",
+            "value": 128286162,
+            "range": "± 1676261",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/1024",
+            "value": 32488,
+            "range": "± 343",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/1048576",
+            "value": 909564,
+            "range": "± 35275",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/104857600",
+            "value": 125760721,
+            "range": "± 3684132",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keygen",
+            "value": 10408,
+            "range": "± 133",
             "unit": "ns/iter"
           }
         ]
