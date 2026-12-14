@@ -123,7 +123,7 @@ cargo build --release -p pqfile-desktop
 # 2. Open Inno Setup and compile, or run from command line:
 iscc pqfile-desktop\packaging\setup.iss
 
-# Output: pqfile-desktop\packaging\output\pqfile-setup-4.4.0.exe
+# Output: pqfile-desktop\packaging\output\pqfile-setup-4.5.0.exe
 ```
 
 Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) installed.

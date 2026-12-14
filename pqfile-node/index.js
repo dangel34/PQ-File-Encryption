@@ -102,7 +102,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-android-arm64')
         const bindingPackageVersion = require('@dangel34/pqfile-android-arm64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -118,7 +118,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-android-arm-eabi')
         const bindingPackageVersion = require('@dangel34/pqfile-android-arm-eabi/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -139,7 +139,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-win32-x64-gnu')
           const bindingPackageVersion = require('@dangel34/pqfile-win32-x64-gnu/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -155,7 +155,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-win32-x64-msvc')
           const bindingPackageVersion = require('@dangel34/pqfile-win32-x64-msvc/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -172,7 +172,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-win32-ia32-msvc')
         const bindingPackageVersion = require('@dangel34/pqfile-win32-ia32-msvc/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -188,7 +188,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-win32-arm64-msvc')
         const bindingPackageVersion = require('@dangel34/pqfile-win32-arm64-msvc/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -207,7 +207,7 @@ function requireNative() {
       const binding = require('@dangel34/pqfile-darwin-universal')
       const bindingPackageVersion = require('@dangel34/pqfile-darwin-universal/package.json').version
       if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-        throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
       }
       return binding
     } catch (e) {
@@ -223,7 +223,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-darwin-x64')
         const bindingPackageVersion = require('@dangel34/pqfile-darwin-x64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -239,7 +239,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-darwin-arm64')
         const bindingPackageVersion = require('@dangel34/pqfile-darwin-arm64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -259,7 +259,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-freebsd-x64')
         const bindingPackageVersion = require('@dangel34/pqfile-freebsd-x64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -275,7 +275,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-freebsd-arm64')
         const bindingPackageVersion = require('@dangel34/pqfile-freebsd-arm64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -291,7 +291,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-freebsd-ppc64')
         const bindingPackageVersion = require('@dangel34/pqfile-freebsd-ppc64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -312,7 +312,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-x64-musl')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-x64-musl/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -328,7 +328,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-x64-gnu')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-x64-gnu/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -346,7 +346,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-arm64-musl')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-arm64-musl/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -362,7 +362,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-arm64-gnu')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-arm64-gnu/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -380,7 +380,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-arm-musleabihf')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-arm-musleabihf/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -396,7 +396,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-arm-gnueabihf')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-arm-gnueabihf/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -414,7 +414,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-loong64-musl')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-loong64-musl/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -430,7 +430,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-loong64-gnu')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-loong64-gnu/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -448,7 +448,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-riscv64-musl')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-riscv64-musl/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -464,7 +464,7 @@ function requireNative() {
           const binding = require('@dangel34/pqfile-linux-riscv64-gnu')
           const bindingPackageVersion = require('@dangel34/pqfile-linux-riscv64-gnu/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
         } catch (e) {
@@ -481,7 +481,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-linux-ppc64-gnu')
         const bindingPackageVersion = require('@dangel34/pqfile-linux-ppc64-gnu/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -497,7 +497,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-linux-s390x-gnu')
         const bindingPackageVersion = require('@dangel34/pqfile-linux-s390x-gnu/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -517,7 +517,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-openharmony-arm64')
         const bindingPackageVersion = require('@dangel34/pqfile-openharmony-arm64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -533,7 +533,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-openharmony-x64')
         const bindingPackageVersion = require('@dangel34/pqfile-openharmony-x64/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -549,7 +549,7 @@ function requireNative() {
         const binding = require('@dangel34/pqfile-openharmony-arm')
         const bindingPackageVersion = require('@dangel34/pqfile-openharmony-arm/package.json').version
         if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          throw new Error(`Native binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
       } catch (e) {
@@ -691,7 +691,7 @@ if (!nativeBinding || forceWasi) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@dangel34/pqfile-wasm32-wasi/package.json').version
           if (__napiStripBuildMetadata(bindingPackageVersion) !== '4.4.0') {
-            throw new Error(`WASI binding package version mismatch, expected 4.4.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            throw new Error(`WASI binding package version mismatch, expected 4.5.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         wasiBinding = require('@dangel34/pqfile-wasm32-wasi')

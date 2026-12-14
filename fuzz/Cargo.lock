@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "pqfile"
-version = "4.4.0"
+version = "4.5.0"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",
