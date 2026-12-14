@@ -30,6 +30,10 @@ paths = [
     '''examples/gen_vectors\.rs''',
     # Match both bare `tests/compat/` and workspace-prefixed `pqfile/tests/compat/`
     '''(pqfile/)?tests/compat/''',
+    # Throwaway age identities generated only for the age interop and
+    # `migrate` tests (classic X25519 and post-quantum reference pairs).
+    '''(pqfile/)?tests/data/age_migrate/''',
+    '''(pqfile/)?tests/data/age_pq_vector\.txt''',
 ]
 regexes = [
     # Passphrase strings used in unit tests. The quoted-literal forms (rather
@@ -57,5 +61,8 @@ regexes = [
     # *labels* documenting the format (immediately followed by a byte-length
     # note, never actual key bytes), but still trip the default `private-key`
     # rule's entropy heuristic.
-    '''-----BEGIN X25519 IDENTITY (ENCRYPTED )?PRIVATE KEY-----''',
+    '''-----BEGIN (X25519 IDENTITY|X-WING) (ENCRYPTED )?PRIVATE KEY-----''',
+    # Dummy classic age identity (a repeated filler pattern, not a real key)
+    # used to test that pqfile refuses classic X25519 age identities.
+    '''AGE-SECRET-KEY-1GFPYYSJZGFPYYSJZGFPYYSJZGFPYYSJZGFPYYSJZGFPYYSJZGFPQ4EGAEX''',
 ]
