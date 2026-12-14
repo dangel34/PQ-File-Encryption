@@ -201,7 +201,6 @@ pub(crate) fn encode(tag: &str, body: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
     fn assert_same_as_pem(input: &[u8]) {
         match (pem::parse(input), parse(input)) {
@@ -256,58 +255,67 @@ mod tests {
         }
     }
 
-    // Alphabet biased towards PEM syntax so the generator reaches the
-    // interesting framing branches rather than failing at the first byte.
-    fn pemish() -> impl Strategy<Value = Vec<u8>> {
-        let atoms = prop_oneof![
-            Just(b"-----BEGIN ".to_vec()),
-            Just(b"-----END ".to_vec()),
-            Just(b"-----".to_vec()),
-            Just(b"-".to_vec()),
-            Just(b"\n".to_vec()),
-            Just(b"\r\n".to_vec()),
-            Just(b"\n\n".to_vec()),
-            Just(b" ".to_vec()),
-            Just(b":".to_vec()),
-            Just(b"=".to_vec()),
-            Just(b"KEY".to_vec()),
-            Just(b"AAAA".to_vec()),
-            Just(b"QUJD".to_vec()),
-            any::<u8>().prop_map(|b| vec![b]),
-        ];
-        prop::collection::vec(atoms, 0..40).prop_map(|v| v.concat())
-    }
+    // proptest is a dev-dependency only off wasm32 (see Cargo.toml), so the
+    // property tests are left out of the wasm smoke-test build; the fixed
+    // cases above still run there.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(4000))]
-
-        #[test]
-        fn agrees_with_pem_on_pem_like_input(input in pemish()) {
-            assert_same_as_pem(&input);
+        // Alphabet biased towards PEM syntax so the generator reaches the
+        // interesting framing branches rather than failing at the first byte.
+        fn pemish() -> impl Strategy<Value = Vec<u8>> {
+            let atoms = prop_oneof![
+                Just(b"-----BEGIN ".to_vec()),
+                Just(b"-----END ".to_vec()),
+                Just(b"-----".to_vec()),
+                Just(b"-".to_vec()),
+                Just(b"\n".to_vec()),
+                Just(b"\r\n".to_vec()),
+                Just(b"\n\n".to_vec()),
+                Just(b" ".to_vec()),
+                Just(b":".to_vec()),
+                Just(b"=".to_vec()),
+                Just(b"KEY".to_vec()),
+                Just(b"AAAA".to_vec()),
+                Just(b"QUJD".to_vec()),
+                any::<u8>().prop_map(|b| vec![b]),
+            ];
+            prop::collection::vec(atoms, 0..40).prop_map(|v| v.concat())
         }
 
-        #[test]
-        fn agrees_with_pem_on_valid_blocks(
-            tag in "[A-Z0-9 -]{1,30}",
-            body in prop::collection::vec(any::<u8>(), 0..300),
-        ) {
-            let encoded = pem::encode(&pem::Pem::new(tag, body));
-            assert_same_as_pem(encoded.as_bytes());
-        }
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4000))]
 
-        #[test]
-        fn encode_matches_pem_encode(
-            tag in "[A-Z0-9 +-]{1,40}",
-            body in prop::collection::vec(any::<u8>(), 0..400),
-        ) {
-            let ours = encode(&tag, &body);
-            prop_assert_eq!(&ours, &pem::encode(&pem::Pem::new(tag, body)));
-            prop_assert_eq!(ours.len(), ours.capacity());
-        }
+            #[test]
+            fn agrees_with_pem_on_pem_like_input(input in pemish()) {
+                assert_same_as_pem(&input);
+            }
 
-        #[test]
-        fn agrees_with_pem_on_arbitrary_bytes(input in prop::collection::vec(any::<u8>(), 0..200)) {
-            assert_same_as_pem(&input);
+            #[test]
+            fn agrees_with_pem_on_valid_blocks(
+                tag in "[A-Z0-9 -]{1,30}",
+                body in prop::collection::vec(any::<u8>(), 0..300),
+            ) {
+                let encoded = pem::encode(&pem::Pem::new(tag, body));
+                assert_same_as_pem(encoded.as_bytes());
+            }
+
+            #[test]
+            fn encode_matches_pem_encode(
+                tag in "[A-Z0-9 +-]{1,40}",
+                body in prop::collection::vec(any::<u8>(), 0..400),
+            ) {
+                let ours = encode(&tag, &body);
+                prop_assert_eq!(&ours, &pem::encode(&pem::Pem::new(tag, body)));
+                prop_assert_eq!(ours.len(), ours.capacity());
+            }
+
+            #[test]
+            fn agrees_with_pem_on_arbitrary_bytes(input in prop::collection::vec(any::<u8>(), 0..200)) {
+                assert_same_as_pem(&input);
+            }
         }
     }
 }
