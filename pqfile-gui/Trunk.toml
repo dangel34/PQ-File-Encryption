@@ -4,3 +4,23 @@ dist    = "dist"
 # Requires the `binaryen` package (provides wasm-opt) to be in PATH.
 # In CI this is installed via: apt-get install -y binaryen
 wasm_opt = "s"
+
+# `trunk serve`'s live-reload client is an inline script that trunk fills in
+# per response, so the strict CSP (no 'unsafe-inline') would block it. Reload
+# the page manually after a rebuild.
+[serve]
+no_autoreload = true
+
+# Move every inline <script> in the built index.html (trunk's WASM loader)
+# into an external, content-hashed file, so the Content-Security-Policy can
+# drop 'unsafe-inline' from script-src. Fails the build if an inline script or on...= handler would be
+# left behind. Needs Python 3 (standard library only). See the script's
+# docstring for details.
+[[hooks]]
+stage = "post_build"
+command = "python3"
+command_arguments = ["scripts/externalize_inline_scripts.py"]
+
+[hooks.windows]
+command = "python"
+command_arguments = ["scripts/externalize_inline_scripts.py"]

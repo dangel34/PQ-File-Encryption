@@ -18,14 +18,14 @@ use crate::format::{
     make_chunk_aad, PqfHeader, PqfHeaderV4, PqfHeaderV8, RecipientEntryV4, RecipientEntryV8,
     BASE_NONCE_LEN, CHUNK_SIZE, COMPRESSION_NONE, EK_LEN_1024, EK_LEN_512, EK_LEN_768,
     HEADER_LEN_768, HYBRID_CT_LEN_768, HYBRID_EK_LEN_768, KEM_VARIANT_1024, KEM_VARIANT_512,
-    KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, MAX_CHUNK_SIZE, MAX_ORIGINAL_SIZE, NONCE_LEN,
-    PADDED_CT_LEN, VERSION, VERSION_AUTH_BIT, VERSION_V3, VERSION_V4, VERSION_V5, VERSION_V8,
-    VERSION_V9, WRAPPED_KEY_LEN,
+    KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING, MAX_CHUNK_SIZE, MAX_ORIGINAL_SIZE,
+    NONCE_LEN, PADDED_CT_LEN, VERSION, VERSION_AUTH_BIT, VERSION_V3, VERSION_V4, VERSION_V5,
+    VERSION_V8, VERSION_V9, WRAPPED_KEY_LEN,
 };
 // Used only in the native compressed-encrypt path and its tests.
 #[cfg(not(target_arch = "wasm32"))]
 use crate::format::{COMPRESSION_ZSTD, VERSION_V6};
-use crate::keygen::{PUB_TAG, PUB_TAG_1024, PUB_TAG_512, PUB_TAG_HYBRID_768};
+use crate::keygen::{PUB_TAG, PUB_TAG_1024, PUB_TAG_512, PUB_TAG_HYBRID_768, PUB_TAG_XWING};
 use crate::secret::LockedSecret;
 
 pub(crate) enum EkVariant {
@@ -33,6 +33,7 @@ pub(crate) enum EkVariant {
     Kem768(Vec<u8>),
     Kem1024(Vec<u8>),
     HybridKem768 { x25519_pk: [u8; 32], ml_ek: Vec<u8> },
+    XWing(Box<crate::xwing::EncapsulationKey>),
 }
 
 /// Encrypts `plaintext` in a single pass (v2 format). Kept for library consumers
@@ -253,9 +254,11 @@ pub fn encrypt_stream(
 /// `ct_len` from the supplied key, so a wrong key type simply fails to parse
 /// rather than needing a field to check against.
 ///
-/// The KEM ciphertext, X25519 ephemeral key (hybrid mode), and nonce are all
-/// computationally indistinguishable from random bytes; `ORIGINAL_SIZE` is the
-/// one field that is not (small files leave high-order zero bytes visible).
+/// Nothing in the output names pqfile or a key type, but it is not
+/// indistinguishable from random bytes: ML-KEM ciphertexts are measurably
+/// biased, the X25519 ephemeral key (hybrid and X-Wing) always has its top bit
+/// clear, and `ORIGINAL_SIZE` leaves high-order zero bytes visible for small
+/// files. See `docs/SECURITY.md`, "Metadata protection".
 /// Combine with [`PadmeReader`](crate::padding::PadmeReader) if the true
 /// plaintext length is also sensitive - `original_size` should still be the
 /// real length so the padding can be stripped back off on decrypt, exactly as
@@ -397,6 +400,10 @@ pub(crate) fn parse_encapsulation_key(pubkey_pem: &str) -> Result<(EkVariant, u1
                 KEM_VARIANT_HYBRID_768,
             ))
         }
+        t if t == PUB_TAG_XWING => Ok((
+            EkVariant::XWing(Box::new(crate::xwing::parse_ek(raw)?)),
+            KEM_VARIANT_XWING,
+        )),
         _ => Err(PqfileError::InvalidPem(
             "unrecognised public key tag".to_owned(),
         )),
@@ -451,6 +458,7 @@ pub(crate) fn encapsulate(ek: EkVariant) -> Result<(Vec<u8>, LockedSecret<32>), 
             let ss = hybrid_hkdf(x25519_ss.as_bytes(), ml_ss.as_slice())?;
             Ok((kem_ct, ss))
         }
+        EkVariant::XWing(ek) => Ok(crate::xwing::encapsulate(&ek)),
     }
 }
 
@@ -1444,9 +1452,23 @@ where
         Ok(())
     })();
 
-    // Always join the reader thread, even on error, to avoid leaking it.
-    let _ = reader_thread.join();
-    result
+    // Drop the receiver before joining: on an early error the reader may be
+    // blocked in `tx.send` on a full channel, and only a closed channel
+    // wakes it. Joining with `rx` still alive would hang forever.
+    drop(rx);
+    let joined = reader_thread.join();
+    match (result, joined) {
+        (Err(e), _) => Err(e),
+        // A panicking reader drops `tx` without an error message, which the
+        // loop above can't tell apart from end of input: it has already
+        // sealed the last chunk received as the final one. Report it, so the
+        // caller discards an output that would otherwise decrypt cleanly to
+        // a silently truncated plaintext.
+        (Ok(()), Err(_)) => Err(PqfileError::Io(std::io::Error::other(
+            "input reader thread panicked; the encrypted output is incomplete",
+        ))),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 /// Wraps `session_key` under `ss` using AES-256-GCM with a zero nonce.
@@ -1612,6 +1634,65 @@ mod tests {
 
     fn keypair() -> (String, String) {
         keygen_bytes(768, None).unwrap()
+    }
+
+    /// Yields `good` bytes, then panics, as a buggy or poisoned `Read` impl might.
+    struct PanicAfter {
+        good: usize,
+    }
+    impl Read for PanicAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.good == 0 {
+                panic!("test reader panic (expected)");
+            }
+            let n = buf.len().min(self.good);
+            buf[..n].fill(0xAB);
+            self.good -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn pipelined_encrypt_reports_reader_panic_instead_of_truncating() {
+        let cipher = ChaCha20Poly1305::new(&[1u8; 32].into());
+        let mut out = Vec::new();
+        let res = encrypt_chunks_pipelined(
+            &cipher,
+            &[0u8; BASE_NONCE_LEN],
+            1024,
+            &[0u8; 32],
+            PanicAfter { good: 3000 },
+            &mut out,
+        );
+        assert!(
+            matches!(res, Err(PqfileError::Io(ref e)) if e.to_string().contains("panicked")),
+            "got {res:?}"
+        );
+    }
+
+    #[test]
+    fn pipelined_encrypt_does_not_hang_when_writer_fails() {
+        /// Fails on the first write, so the encryptor errors out while the
+        /// reader is still producing chunks into a full channel.
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cipher = ChaCha20Poly1305::new(&[1u8; 32].into());
+        let res = encrypt_chunks_pipelined(
+            &cipher,
+            &[0u8; BASE_NONCE_LEN],
+            16,
+            &[0u8; 32],
+            std::io::repeat(0x5A).take(1 << 20),
+            &mut FailingWriter,
+        );
+        assert!(matches!(res, Err(PqfileError::Io(_))), "got {res:?}");
     }
 
     fn keypair_1024() -> (String, String) {

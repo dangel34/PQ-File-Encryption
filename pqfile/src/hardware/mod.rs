@@ -42,6 +42,8 @@ pub const HW_TAG_768: &str = "ML-KEM-768 HARDWARE KEY REFERENCE";
 pub const HW_TAG_1024: &str = "ML-KEM-1024 HARDWARE KEY REFERENCE";
 /// PEM tag for a hybrid X25519+ML-KEM-768 hardware key reference.
 pub const HW_TAG_HYBRID_768: &str = "X25519+ML-KEM-768 HARDWARE KEY REFERENCE";
+/// PEM tag for an X-Wing hardware key reference.
+pub const HW_TAG_XWING: &str = "X-WING HARDWARE KEY REFERENCE";
 /// PEM tag for an ML-DSA-65 hardware signing key reference.
 pub const HW_TAG_SIGNING: &str = "ML-DSA-65 HARDWARE SIGNING KEY REFERENCE";
 /// PEM tag for an SLH-DSA-SHAKE-192f hardware signing key reference.
@@ -59,6 +61,7 @@ pub fn is_hardware_tag(tag: &str) -> bool {
             | HW_TAG_768
             | HW_TAG_1024
             | HW_TAG_HYBRID_768
+            | HW_TAG_XWING
             | HW_TAG_SIGNING
             | HW_TAG_SIGNING_SLH
     )
@@ -80,7 +83,7 @@ pub(crate) fn generate_and_store(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (label, seed_len, backend_id);
-        return Err(wasm_unsupported());
+        Err(wasm_unsupported())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -105,7 +108,7 @@ pub(crate) fn load_seed(body: &[u8]) -> Result<Zeroizing<Vec<u8>>, PqfileError> 
     #[cfg(target_arch = "wasm32")]
     {
         let _ = body;
-        return Err(wasm_unsupported());
+        Err(wasm_unsupported())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

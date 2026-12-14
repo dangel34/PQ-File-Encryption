@@ -79,21 +79,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Install system dependencies (Linux)
         if: matrix.os == 'ubuntu-latest'
-        uses: ./.github/actions/install-linux-deps
+        uses: $/.github/actions/install-linux-deps
 
       # No Cargo cache here, deliberately: restoring a poisonable cache into a
       # release build would let a poisoned entry flow into the shipped,
       # provenance-attested binaries (zizmor cache-poisoning). Releases are
       # rare enough that a cold build is an acceptable price.
       - name: Install cargo-auditable
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-auditable
 
@@ -130,7 +130,7 @@ jobs:
           pgo_build() {
             echo "== PGO: instrumented build =="
             RUSTFLAGS="-Cprofile-generate=$PROFILE_DIR" \
-              cargo auditable build --release --locked -p pqfile-cli --features update-check --target ${{ matrix.target }} || return 1
+              cargo auditable build --release --locked -p pqfile-cli --features update-check,age-migrate --target ${{ matrix.target }} || return 1
 
             echo "== PGO: training workload =="
             LLVM_PROFILE_FILE="$PROFILE_DIR/pqfile_%m_%p.profraw" \
@@ -141,14 +141,14 @@ jobs:
 
             echo "== PGO: optimized build =="
             RUSTFLAGS="-Cprofile-use=$PROFILE_DIR/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
-              cargo auditable build --release --locked -p pqfile-cli --features update-check --target ${{ matrix.target }} || return 1
+              cargo auditable build --release --locked -p pqfile-cli --features update-check,age-migrate --target ${{ matrix.target }} || return 1
           }
 
           if pgo_build; then
             echo "PGO build succeeded."
           else
             echo "::warning::PGO build failed for ${{ matrix.target }}; falling back to a normal (non-PGO) build for pqfile-cli"
-            cargo auditable build --release --locked -p pqfile-cli --features update-check --target ${{ matrix.target }}
+            cargo auditable build --release --locked -p pqfile-cli --features update-check,age-migrate --target ${{ matrix.target }}
           fi
 
       - name: Build desktop GUI
@@ -166,7 +166,7 @@ jobs:
       # binary from the steps above is what actually ships.
       - name: Install cargo-deb and cargo-generate-rpm
         if: matrix.os == 'ubuntu-latest'
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deb,cargo-generate-rpm
 
@@ -186,13 +186,27 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends squashfs-tools
 
-          # --proto '=https': refuse to follow a redirect to a non-https URL,
-          # rather than trusting whatever scheme a compromised/rehosted
-          # continuous-release redirect might point at.
+          # Fixed release assets verified against committed SHA-256 hashes,
+          # not the rolling `continuous` builds: the AppImage this step
+          # produces is SLSA-attested and cosign-signed, so the tools that
+          # build it must not change underneath a release without a reviewed
+          # commit (same policy as the pinned trunk version in the wasm job).
+          # To update: pick a newer tagged release, download both files, and
+          # replace the tags and hashes below. The linuxdeploy hash matches
+          # GitHub's own asset digest for that release; the plugin's release
+          # predates asset digests.
+          # --proto '=https': refuse to follow a redirect to a non-https URL.
+          LINUXDEPLOY_TAG=1-alpha-20251107-1
+          LINUXDEPLOY_SHA256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          PLUGIN_TAG=1-alpha-20250213-1
+          PLUGIN_SHA256=992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3
           curl -sSL --proto '=https' --tlsv1.2 -o linuxdeploy \
-            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/${LINUXDEPLOY_TAG}/linuxdeploy-x86_64.AppImage"
           curl -sSL --proto '=https' --tlsv1.2 -o linuxdeploy-plugin-appimage \
-            https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
+            "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/${PLUGIN_TAG}/linuxdeploy-plugin-appimage-x86_64.AppImage"
+          printf '%s  %s\n' \
+            "$LINUXDEPLOY_SHA256" linuxdeploy \
+            "$PLUGIN_SHA256" linuxdeploy-plugin-appimage | sha256sum -c -
           chmod +x linuxdeploy linuxdeploy-plugin-appimage
 
           mkdir -p AppDir
@@ -244,7 +258,14 @@ jobs:
           done
           iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/icon.icns"
 
-          brew install create-dmg
+          # create-dmg pinned to a commit (v1.3.0), not `brew install`, which
+          # takes whatever the tap has today. Run from the checkout: the
+          # repo's `.this-is-the-create-dmg-repo` marker makes the script
+          # use its bundled support files.
+          git init -q create-dmg-src
+          git -C create-dmg-src fetch -q --depth 1 https://github.com/create-dmg/create-dmg.git a2b71d0fda6d0df2a86dc7f67082d4d73e84c59f
+          git -C create-dmg-src checkout -q FETCH_HEAD
+          export PATH="$PWD/create-dmg-src:$PATH"
           # create-dmg has no "don't sign" flag - it only signs when you
           # explicitly pass --codesign <identity>, so omitting that flag
           # entirely already produces the unsigned DMG we want.
@@ -266,7 +287,8 @@ jobs:
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          choco install innosetup -y --no-progress
+          # Pinned; the Chocolatey package checks the installer's SHA-256.
+          choco install innosetup --version 6.7.1 -y --no-progress
           New-Item -ItemType Directory -Force target\release | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\pqfile-desktop.exe" "target\release\pqfile-desktop.exe"
           iscc /DAppVersion=$env:APP_VERSION "pqfile-desktop\packaging\setup.iss"
@@ -318,7 +340,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
@@ -374,10 +396,35 @@ jobs:
           pattern: artifacts-*
           merge-multiple: true
 
+      # SBOMs are generated before checksums.txt so they are covered by the
+      # checksum file, its cosign signature and the SLSA attestation below,
+      # like every other release asset.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+        with:
+          toolchain: stable
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-cyclonedx
+
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          cargo cyclonedx --format json --override-filename bom --all
+          # cargo-cyclonedx writes bom.json next to each Cargo.toml; collect them all
+          mkdir -p artifacts
+          for bom in pqfile/bom.json pqfile-cli/bom.json pqfile-gui/bom.json pqfile-desktop/bom.json; do
+            crate=$(dirname "$bom")
+            cp "$bom" "artifacts/sbom-${crate}.cdx.json"
+          done
+
       - name: Generate checksums
         run: |
           cd artifacts
-          sha256sum ./* | sort > checksums.txt
+          # Bare file names (`hash  name`), the standard sha256sum layout that
+          # package managers' hash lookups expect. Releases up to 4.4.0 used
+          # `./name`.
+          sha256sum -- * | sort > checksums.txt
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -399,31 +446,12 @@ jobs:
             artifacts/checksums.txt
         # Verified in publish.yml's `deploy` job (`Verify checksums signature`
         # step) before checksums.txt is trusted to authenticate the WASM
-        # tarball pulled from the release. Manual verification uses the same
-        # command: cosign verify-blob \
+        # tarball pulled from the release. Users get the same command in
+        # every release body (.github/release-notes-verify.md): cosign verify-blob \
         #   --bundle artifacts/checksums.txt.bundle \
         #   --certificate-identity "https://github.com/dangel34/PQ-File-Encryption/.github/workflows/release.yml@refs/tags/<TAG>" \
         #   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
         #   artifacts/checksums.txt
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable # zizmor: ignore[ref-version-mismatch]
-        with:
-          toolchain: stable
-
-      - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: cargo-cyclonedx
-
-      - name: Generate SBOM (CycloneDX)
-        run: |
-          cargo cyclonedx --format json --override-filename bom --all
-          # cargo-cyclonedx writes bom.json next to each Cargo.toml; collect them all
-          mkdir -p artifacts
-          for bom in pqfile/bom.json pqfile-cli/bom.json pqfile-gui/bom.json pqfile-desktop/bom.json; do
-            crate=$(dirname "$bom")
-            cp "$bom" "artifacts/sbom-${crate}.cdx.json"
-          done
 
       - name: Publish draft release
         env:
@@ -435,8 +463,14 @@ jobs:
             echo "Release already published - skipping to avoid reverting to draft"
             exit 0
           fi
+          # Verification instructions go first, then GitHub's generated
+          # notes (gh appends those after --notes-file). Bash substitution
+          # rather than sed, so nothing in the tag is read as a pattern.
+          notes=$(cat .github/release-notes-verify.md)
+          printf '%s\n\n' "${notes//__TAG__/$RELEASE_TAG}" > release-notes.md
           gh release create "$RELEASE_TAG" \
             --title "pqfile $RELEASE_TAG" \
+            --notes-file release-notes.md \
             --generate-notes \
             --draft \
             ./artifacts/*

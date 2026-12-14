@@ -67,7 +67,7 @@ pub(crate) fn run_seal(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let sk_pem = std::fs::read_to_string(&key)?;
+    let sk_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&sk_pem, "Enter passphrase for identity key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let recipient_identity_pk_pem = std::fs::read_to_string(&recipient_identity)?;
@@ -121,10 +121,10 @@ pub(crate) fn run_unseal(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let privkey_pem = std::fs::read_to_string(&key)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
-    let identity_sk_pem = std::fs::read_to_string(&identity_key)?;
+    let identity_sk_pem = crate::io_util::read_secret_pem(&identity_key)?;
     let identity_pp =
         maybe_prompt_passphrase(&identity_sk_pem, "Enter passphrase for identity key: ")?;
     let identity_pp_str = identity_pp.as_deref().map(|z| z.as_str());

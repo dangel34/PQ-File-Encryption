@@ -39,17 +39,9 @@ pub(crate) fn run_decrypt(
     #[cfg(feature = "audit")] audit_recipient: Option<String>,
     json: bool,
 ) -> Result<(), PqfileError> {
-    if resume {
-        if tlock {
-            return Err(PqfileError::Io(io::Error::other(
-                "--resume is not supported with --tlock",
-            )));
-        }
-        return run_decrypt_resumable(key, no_config, &input, output.as_deref(), force, json);
-    }
     // Merge config-file defaults for --audit-log/--audit-key/--audit-recipient
-    // once, here, before any of the branches below - each of tlock/stealth/
-    // passphrase/key-based only ever executes one path per invocation
+    // once, here, before any of the branches below - each of resume/tlock/
+    // stealth/passphrase/key-based only ever executes one path per invocation
     // (mutually exclusive, unlike encrypt's --recursive), so there is no
     // repeated-passphrase-prompt concern that would need special-casing.
     #[cfg(feature = "audit")]
@@ -61,6 +53,27 @@ pub(crate) fn run_decrypt(
             audit_recipient.or(cfg.audit_recipient),
         )
     };
+    if resume {
+        if tlock {
+            return Err(PqfileError::Io(io::Error::other(
+                "--resume is not supported with --tlock",
+            )));
+        }
+        let fingerprint =
+            run_decrypt_resumable(key, no_config, &input, output.as_deref(), force, json)?;
+        // A resumed decrypt is still a decrypt: log it like every other path.
+        #[cfg(feature = "audit")]
+        log_decrypt_event(
+            &audit_log,
+            &audit_key,
+            &audit_recipient,
+            &input,
+            &fingerprint,
+        )?;
+        #[cfg(not(feature = "audit"))]
+        let _ = fingerprint;
+        return Ok(());
+    }
     let (to_stdout, out_path) = resolve_decrypt_out_path(&input, output.as_deref(), force)?;
     let reader = open_reader(&input)?;
     let mut reader = maybe_wrap_fec(reader, fec, &input)?;
@@ -83,7 +96,7 @@ pub(crate) fn run_decrypt(
 
     if stealth {
         let key_path = resolve_key_path(key, no_config)?;
-        let privkey_pem = std::fs::read_to_string(&key_path)?;
+        let privkey_pem = crate::io_util::read_secret_pem(&key_path)?;
         let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
         let pp_str = pp.as_deref().map(|z| z.as_str());
         let mut writer = CliOutput::new(to_stdout, &out_path)?;
@@ -150,7 +163,7 @@ pub(crate) fn run_decrypt(
         }
     } else {
         let key_path = resolve_key_path(key, no_config)?;
-        let privkey_pem = std::fs::read_to_string(&key_path)?;
+        let privkey_pem = crate::io_util::read_secret_pem(&key_path)?;
         let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
         let pp_str = pp.as_deref().map(|z| z.as_str());
         if parallel {
@@ -206,7 +219,7 @@ fn run_decrypt_resumable(
     output: Option<&str>,
     force: bool,
     json: bool,
-) -> Result<(), PqfileError> {
+) -> Result<String, PqfileError> {
     if input == "-" {
         return Err(PqfileError::Io(io::Error::other(
             "--resume requires a real input file, not stdin",
@@ -225,7 +238,7 @@ fn run_decrypt_resumable(
     };
 
     let key_path = resolve_key_path(key, no_config)?;
-    let privkey_pem = std::fs::read_to_string(&key_path)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&key_path)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
 
@@ -238,12 +251,7 @@ fn run_decrypt_resumable(
     let safe_chunks =
         (already_bytes / chunk_size).min(u64::from(num_chunks.saturating_sub(1))) as u32;
 
-    let mut out_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&out_path)?;
+    let mut out_file = open_resume_output(&out_path)?;
 
     // Verify the prefix chunk by chunk instead of trusting its length.
     let mut verified_chunks: u32 = 0;
@@ -281,7 +289,59 @@ fn run_decrypt_resumable(
     out_file.flush().map_err(PqfileError::Io)?;
 
     emit_json_ok(json, false, &out_path)?;
-    Ok(())
+    Ok(pqfile::keygen::fingerprint_pem(&privkey_pem))
+}
+
+/// Opens the `--resume` output for reading and writing in place, refusing to
+/// go through a symlink (or any non-regular file).
+///
+/// `--resume` can't use the atomic temp-file-and-rename every other output
+/// path uses, since the point is to keep the bytes already written. Opening
+/// the path plainly would follow a symlink planted there and truncate and
+/// overwrite whatever it points at. Instead:
+/// - a new output is created with `create_new`, which fails on any existing
+///   entry, a dangling symlink included, rather than following it;
+/// - an existing one must be a regular file. On Windows the open itself
+///   doesn't follow reparse points. On Unix the opened file's device and inode
+///   must match a fresh `lstat` of the path, so a swap between the check and
+///   the open is caught before any byte is written.
+fn open_resume_output(path: &Path) -> Result<std::fs::File, PqfileError> {
+    let refuse = || {
+        PqfileError::Io(io::Error::other(format!(
+            "--resume refuses to write through a symlink or non-regular file: {}",
+            path.display()
+        )))
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return Err(refuse()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            opts.create_new(true);
+        }
+        Err(e) => return Err(PqfileError::Io(e)),
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(refuse());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::symlink_metadata(path)?;
+        if !now.file_type().is_file() || now.dev() != opened.dev() || now.ino() != opened.ino() {
+            return Err(refuse());
+        }
+    }
+    Ok(file)
 }
 
 /// Wraps `reader` in a [`pqfile::fec::FecRepairReader`] when `--fec` was
@@ -450,7 +510,7 @@ pub(crate) fn run_check(
 
     if stealth {
         let key_path = resolve_key_path(key, no_config)?;
-        let privkey_pem = std::fs::read_to_string(&key_path)?;
+        let privkey_pem = crate::io_util::read_secret_pem(&key_path)?;
         let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
         let pp_str = pp.as_deref().map(|z| z.as_str());
         let mut sink = CountingSink(0);
@@ -515,7 +575,7 @@ pub(crate) fn run_check(
         }
     } else {
         let key_path = resolve_key_path(key, no_config)?;
-        let privkey_pem = std::fs::read_to_string(&key_path)?;
+        let privkey_pem = crate::io_util::read_secret_pem(&key_path)?;
         let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
         let pp_str = pp.as_deref().map(|z| z.as_str());
         if parallel {
@@ -613,4 +673,24 @@ pub(crate) fn run_tlock_round(
         println!("{round}");
     }
     Ok(())
+}
+
+/// When `decrypt` is handed an age file, explains how to open it instead of
+/// reporting a bad magic number.
+pub(crate) fn age_file_hint(e: PqfileError, input: &str) -> PqfileError {
+    use std::io::Read;
+    if !matches!(e, PqfileError::InvalidMagic) || input == "-" {
+        return e;
+    }
+    let mut prefix = Vec::with_capacity(64);
+    let read = std::fs::File::open(input).and_then(|f| f.take(64).read_to_end(&mut prefix));
+    if read.is_err() || !pqfile::age::is_age_file(&prefix) {
+        return e;
+    }
+    let msg = if cfg!(feature = "age-files") {
+        "this is an age file, not a .pqf file: decrypt it with `pqfile age decrypt -k <X-Wing key>`"
+    } else {
+        "this is an age file, not a .pqf file: this pqfile build can't read age files (it was          built without the `age-files` feature); use `age -d`"
+    };
+    PqfileError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
 }

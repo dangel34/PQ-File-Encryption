@@ -6,7 +6,7 @@ use crate::encrypt;
 use crate::error::PqfileError;
 use crate::format::CHUNK_SIZE;
 use crate::reader::PqfReader;
-use crate::sign;
+use crate::sign::{self, SigDomain};
 
 /// Payload layout inside the encrypted file:
 ///   [signature: sig_len bytes][plaintext: remaining bytes]
@@ -15,8 +15,13 @@ use crate::sign;
 /// 35664 bytes for SLH-DSA-SHAKE-192f) and is implied by the signing or
 /// verifying key the caller supplies; no algorithm byte travels in the file.
 ///
-/// The signature covers SHA3-256(plaintext), not the raw plaintext, to allow
-/// streaming without buffering the entire plaintext before signing.
+/// The signature (domain [`SigDomain::Signcrypt`]) covers
+/// `SHA3-256(recipient public key) || SHA3-256(plaintext)`: the plaintext
+/// hash rather than the plaintext itself, to allow streaming without
+/// buffering it before signing, and the recipient's key so the signature only
+/// verifies for the person it was sent to. Without that, a recipient could
+/// decrypt and re-encrypt the same signed payload to a third party, who would
+/// see it as sent to them by the original sender ("surreptitious forwarding").
 ///
 /// Sign `plaintext_reader` with `sk_pem`, then encrypt the combined payload
 /// (signature ++ plaintext) to `pubkey_pem`.  Two-pass: first hashes the input
@@ -37,8 +42,8 @@ pub fn signcrypt<R: Read + io::Seek>(
     // Pass 1: hash the plaintext
     let hash = hash_stream(input)?;
 
-    // Sign the 32-byte hash
-    let sig_bytes = sign::sign_bytes(sk_pem, &hash, sign_passphrase)?;
+    // Sign the recipient-bound hash
+    let sig_bytes = sign_for_recipient(sk_pem, pubkey_pem, &hash, sign_passphrase)?;
     let sig_len = sig_bytes.len() as u64;
 
     // Rewind for pass 2
@@ -89,8 +94,9 @@ pub fn signdecrypt_bytes<R: Read>(
         }
     })?;
 
+    let recipient_key_hash = *pqf.recipient_key_hash();
     let (plaintext, hash) = read_all_hashing(&mut pqf)?;
-    sign::verify_bytes(vk_pem, &hash, &sig_buf)?;
+    verify_sender(vk_pem, &recipient_key_hash, &hash, &sig_buf)?;
     Ok(plaintext)
 }
 
@@ -146,7 +152,7 @@ pub fn signdecrypt<R: Read>(
         writer.write_all(&buf[..n]).map_err(PqfileError::Io)?;
     }
     let hash = hasher.finalize();
-    sign::verify_bytes(vk_pem, &hash, &sig_buf)
+    verify_sender(vk_pem, pqf.recipient_key_hash(), &hash, &sig_buf)
 }
 
 /// Sign `data` (in a single pass) with `sk_pem`, then encrypt the combined payload to `pubkey_pem`.
@@ -162,12 +168,53 @@ pub fn signcrypt_bytes(
     sign_passphrase: Option<&str>,
 ) -> Result<(), PqfileError> {
     let hash = Sha3_256::digest(data).to_vec();
-    let sig_bytes = sign::sign_bytes(sk_pem, &hash, sign_passphrase)?;
+    let sig_bytes = sign_for_recipient(sk_pem, pubkey_pem, &hash, sign_passphrase)?;
     let sig_len = sig_bytes.len() as u64;
     let sig_cursor = std::io::Cursor::new(sig_bytes);
     let mut combined = sig_cursor.chain(data);
     let combined_size = sig_len + data.len() as u64;
     encrypt::encrypt_stream(pubkey_pem, combined_size, chunk_size, &mut combined, writer)
+}
+
+/// The bytes the sender signs: `SHA3-256(recipient public key) ||
+/// SHA3-256(plaintext)`.
+fn signed_message(recipient_key_hash: &[u8; 32], plaintext_hash: &[u8]) -> Vec<u8> {
+    [recipient_key_hash.as_slice(), plaintext_hash].concat()
+}
+
+/// Signs `plaintext_hash` bound to the recipient key in `pubkey_pem`. The
+/// hash is over the PEM's raw contents, the same bytes the decryptor derives
+/// from the private key (see `PqfReader::recipient_key_hash`).
+fn sign_for_recipient(
+    sk_pem: &str,
+    pubkey_pem: &str,
+    plaintext_hash: &[u8],
+    sign_passphrase: Option<&str>,
+) -> Result<Vec<u8>, PqfileError> {
+    let p = pem::parse(pubkey_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let recipient_key_hash: [u8; 32] = Sha3_256::digest(p.contents()).into();
+    let msg = signed_message(&recipient_key_hash, plaintext_hash);
+    sign::sign_bytes_in(SigDomain::Signcrypt, sk_pem, &msg, sign_passphrase)
+}
+
+/// Checks the sender signature for this recipient. A signature made by a
+/// pqfile version before domain separation (which signed only the plaintext
+/// hash, with no context) is reported as such, never accepted.
+fn verify_sender(
+    vk_pem: &str,
+    recipient_key_hash: &[u8; 32],
+    plaintext_hash: &[u8],
+    sig: &[u8],
+) -> Result<(), PqfileError> {
+    let msg = signed_message(recipient_key_hash, plaintext_hash);
+    match sign::verify_bytes_in(SigDomain::Signcrypt, vk_pem, &msg, sig) {
+        Err(PqfileError::SignatureVerificationFailed)
+            if sign::verify_bytes_without_context(vk_pem, plaintext_hash, sig).is_ok() =>
+        {
+            Err(PqfileError::SignatureFromOlderVersion)
+        }
+        other => other,
+    }
 }
 
 /// Hashes `reader` to the end in `CHUNK_SIZE`-sized reads without buffering
@@ -359,5 +406,108 @@ mod tests {
         let (ciphertext, _, vk_pem, _) = do_signcrypt(plaintext);
         let (_, wrong_priv) = keygen_bytes(768, None).unwrap();
         assert!(signdecrypt_bytes(&wrong_priv, &vk_pem, ciphertext.as_slice(), None).is_err());
+    }
+
+    /// Signcrypt binds the recipient for every recipient key type: the
+    /// decryptor's derived public key must hash to the same bytes the sender
+    /// signed over (raw PEM contents, including the hybrid's X25519 || ML-KEM
+    /// layout and X-Wing's 1216-byte key).
+    #[test]
+    fn roundtrip_for_every_recipient_key_type() {
+        let sk = sign_keygen_bytes(None).unwrap();
+        let keys = [
+            keygen_bytes(512, None).unwrap(),
+            keygen_bytes(768, None).unwrap(),
+            keygen_bytes(1024, None).unwrap(),
+            crate::keygen::keygen_bytes_hybrid_768(None).unwrap(),
+            crate::keygen::keygen_bytes_xwing(None).unwrap(),
+            // Passphrase-protected: the hash comes from the decrypted seed.
+            crate::keygen::keygen_bytes_xwing(Some("pw")).unwrap(),
+        ];
+        for (i, (pub_pem, priv_pem)) in keys.iter().enumerate() {
+            let pp = (i == 5).then_some("pw");
+            let mut ct = Vec::new();
+            signcrypt_bytes(&sk.sk_pem, pub_pem, b"bound", &mut ct, CHUNK_SIZE, None).unwrap();
+            let pt = signdecrypt_bytes(priv_pem, &sk.vk_pem, ct.as_slice(), pp)
+                .unwrap_or_else(|e| panic!("key type #{i}: {e:?}"));
+            assert_eq!(pt, b"bound");
+        }
+    }
+
+    /// The audit's forwarding attack: Bob decrypts a message Alice signcrypted
+    /// to him and re-encrypts the same signed payload to Carol. Carol must not
+    /// accept it as sent to her by Alice.
+    #[test]
+    fn forwarded_message_does_not_verify_for_the_new_recipient() {
+        let alice = sign_keygen_bytes(None).unwrap();
+        let (bob_pub, bob_priv) = keygen_bytes(768, None).unwrap();
+        let (carol_pub, carol_priv) = keygen_bytes(768, None).unwrap();
+
+        let mut to_bob = Vec::new();
+        signcrypt_bytes(
+            &alice.sk_pem,
+            &bob_pub,
+            b"for Bob only",
+            &mut to_bob,
+            CHUNK_SIZE,
+            None,
+        )
+        .unwrap();
+
+        // Bob unwraps the raw payload (signature || plaintext) ...
+        let mut payload = Vec::new();
+        crate::decrypt::decrypt_stream(&bob_priv, &mut to_bob.as_slice(), &mut payload, None)
+            .unwrap();
+        // ... and re-encrypts it, unchanged, to Carol.
+        let mut to_carol = Vec::new();
+        encrypt::encrypt_stream(
+            &carol_pub,
+            payload.len() as u64,
+            CHUNK_SIZE,
+            &mut payload.as_slice(),
+            &mut to_carol,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            signdecrypt_bytes(&carol_priv, &alice.vk_pem, to_carol.as_slice(), None),
+            Err(PqfileError::SignatureVerificationFailed)
+        ));
+        let mut out = Vec::new();
+        assert!(signdecrypt(
+            &carol_priv,
+            &alice.vk_pem,
+            to_carol.as_slice(),
+            &mut out,
+            None
+        )
+        .is_err());
+        // Bob himself still verifies it.
+        signdecrypt_bytes(&bob_priv, &alice.vk_pem, to_bob.as_slice(), None).unwrap();
+    }
+
+    /// A signcrypted file from before domain separation (signature over the
+    /// bare plaintext hash, no context) is refused with a clear error.
+    #[test]
+    fn old_signcrypt_files_are_refused_with_a_clear_error() {
+        let alice = sign_keygen_bytes(None).unwrap();
+        let (bob_pub, bob_priv) = keygen_bytes(768, None).unwrap();
+        let plaintext = b"made by an older pqfile";
+        let hash = Sha3_256::digest(plaintext);
+        let old_sig = crate::sign::sign_without_context_for_tests(&alice.sk_pem, &hash);
+        let payload = [old_sig.as_slice(), plaintext].concat();
+        let mut ct = Vec::new();
+        encrypt::encrypt_stream(
+            &bob_pub,
+            payload.len() as u64,
+            CHUNK_SIZE,
+            &mut payload.as_slice(),
+            &mut ct,
+        )
+        .unwrap();
+        assert!(matches!(
+            signdecrypt_bytes(&bob_priv, &alice.vk_pem, ct.as_slice(), None),
+            Err(PqfileError::SignatureFromOlderVersion)
+        ));
     }
 }

@@ -143,7 +143,12 @@ fn build_signed_blob(
     operator_sk_passphrase: Option<&str>,
 ) -> Result<Vec<u8>, PqfileError> {
     let record_bytes = record.to_bytes()?;
-    let sig = sign::sign_bytes(operator_sk_pem, &record_bytes, operator_sk_passphrase)?;
+    let sig = sign::sign_bytes_in(
+        sign::SigDomain::AuditLog,
+        operator_sk_pem,
+        &record_bytes,
+        operator_sk_passphrase,
+    )?;
     if sig.len() > u16::MAX as usize {
         return Err(PqfileError::AuditLogInvalid(
             "signature unexpectedly large".to_string(),
@@ -424,7 +429,13 @@ pub fn verify_log<R: Read>(
         let record_bytes = &signed_blob[..record_len];
         let sig_bytes = &signed_blob[record_len + 2..];
 
-        sign::verify_bytes(operator_vk_pem, record_bytes, sig_bytes).map_err(|e| {
+        sign::verify_bytes_in(
+            sign::SigDomain::AuditLog,
+            operator_vk_pem,
+            record_bytes,
+            sig_bytes,
+        )
+        .map_err(|e| {
             PqfileError::AuditLogInvalid(format!(
                 "entry {index}: signature verification failed: {e}"
             ))

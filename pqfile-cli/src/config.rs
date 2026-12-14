@@ -19,6 +19,8 @@ pub(crate) struct CliConfig {
     /// Each value is a list of `pqf1…` strings and/or pubkey.pem paths, expanded
     /// in place of a `-r` argument that names a group.
     pub(crate) groups: HashMap<String, Vec<String>>,
+    /// `pq_only = true`: refuse classical-only operations (see `--pq-only`).
+    pub(crate) pq_only: bool,
     /// Default audit log path for `encrypt`/`decrypt --audit-log`.
     #[cfg(feature = "audit")]
     pub(crate) audit_log: Option<PathBuf>,
@@ -93,6 +95,11 @@ fn parse_config_toml(text: &str) -> Result<CliConfig, String> {
             cfg.groups.insert(key.to_owned(), members);
             continue;
         }
+        if key == "pq_only" {
+            cfg.pq_only =
+                parse_toml_bool(v.trim()).map_err(|e| format!("line {}: {e}", idx + 1))?;
+            continue;
+        }
         let val =
             parse_toml_basic_string(v.trim()).map_err(|e| format!("line {}: {e}", idx + 1))?;
         match key {
@@ -146,6 +153,16 @@ fn parse_toml_string_array(v: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Parses a bare TOML boolean (`true` / `false`), allowing a trailing `#` comment.
+fn parse_toml_bool(v: &str) -> Result<bool, String> {
+    let v = v.split_once('#').map_or(v, |(before, _)| before).trim();
+    match v {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("expected `true` or `false`, got `{v}`")),
+    }
+}
+
 fn parse_toml_basic_string(v: &str) -> Result<String, String> {
     let rest = v
         .strip_prefix('"')
@@ -177,6 +194,38 @@ fn parse_toml_basic_string(v: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn config_toml_parses_pq_only() {
+        assert!(!parse_config_toml("").unwrap().pq_only);
+        assert!(
+            parse_config_toml(
+                "pq_only = true  # strict
+"
+            )
+            .unwrap()
+            .pq_only
+        );
+        assert!(
+            !parse_config_toml(
+                "pq_only = false
+"
+            )
+            .unwrap()
+            .pq_only
+        );
+        // A quoted or misspelled value is an error, not a silent "off".
+        assert!(parse_config_toml(
+            "pq_only = \"true\"
+"
+        )
+        .is_err());
+        assert!(parse_config_toml(
+            "pq_only = yes
+"
+        )
+        .is_err());
+    }
 
     #[test]
     fn config_toml_parses_recipient_and_key() {

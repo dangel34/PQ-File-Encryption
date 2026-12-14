@@ -1,13 +1,12 @@
-//! `keygen`, `fingerprint`, `import-key`, and (behind the `fido2` feature)
-//! `fido2-enroll`: commands that create or describe a key pair rather than
-//! operate on file contents.
+//! `keygen`, `fingerprint`, `import-key`, `export-age`, and (behind the
+//! `fido2` feature) `fido2-enroll`: commands that create, convert or describe
+//! a key pair rather than operate on file contents.
 
 use std::path::PathBuf;
 
 use pqfile::error::PqfileError;
 use pqfile::keygen;
 
-#[cfg(feature = "fido2")]
 use crate::io_util::ensure_overwrite_allowed;
 use crate::io_util::write_private_file;
 use crate::json_util::{json_object, kv_str};
@@ -83,14 +82,14 @@ pub(crate) fn run_keygen(
             let pub_path = out.join("pubkey.pem");
             let priv_path = out.join("privkey.pem");
             let pub_pem = std::fs::read_to_string(&pub_path)?;
-            let priv_pem = std::fs::read_to_string(&priv_path)?;
+            let priv_pem = crate::io_util::read_secret_pem(&priv_path)?;
             std::fs::write(
                 &pub_path,
                 format!("# Expires: {date}\n{pub_pem}").as_bytes(),
             )?;
             write_private_file(
                 &priv_path,
-                format!("# Expires: {date}\n{priv_pem}").as_bytes(),
+                zeroize::Zeroizing::new(format!("# Expires: {date}\n{}", *priv_pem)).as_bytes(),
             )?;
         }
         fp
@@ -99,6 +98,8 @@ pub(crate) fn run_keygen(
     let pub_pem_for_rs = std::fs::read_to_string(out.join("pubkey.pem")).unwrap_or_default();
     let recipient_str =
         pqfile::recipient_string::encode_pubkey(&pub_pem_for_rs).unwrap_or_default();
+    // X-Wing keys are also age post-quantum keys.
+    let age_recipient = pqfile::age::pem_to_recipient(&pub_pem_for_rs).unwrap_or_default();
 
     if json {
         println!(
@@ -111,6 +112,7 @@ pub(crate) fn run_keygen(
                 kv_str("storage", if hardware { "hardware" } else { "disk" }),
                 kv_str("expiry", expiry.as_deref().unwrap_or("")),
                 kv_str("recipient_string", &recipient_str),
+                kv_str("age_recipient", &age_recipient),
             ])
         );
     } else {
@@ -123,6 +125,9 @@ pub(crate) fn run_keygen(
         println!("Public key fingerprint: {fp}");
         if !recipient_str.is_empty() {
             println!("Recipient string:       {recipient_str}");
+        }
+        if !age_recipient.is_empty() {
+            println!("age recipient:          {age_recipient}");
         }
         if let Some(ref date) = expiry {
             println!("Expiry: {date}");
@@ -202,7 +207,8 @@ pub(crate) fn run_import_key(
     use_passphrase: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let ssh_pem = std::fs::read_to_string(&from)?;
+    let source = zeroize::Zeroizing::new(std::fs::read_to_string(&from)?);
+    let is_age = pqfile::age::is_age_identity(&source);
     let passphrase = if use_passphrase {
         Some(prompt_passphrase("Enter passphrase for new key: ")?)
     } else {
@@ -219,12 +225,44 @@ pub(crate) fn run_import_key(
         )));
     }
 
-    let (pub_pem, priv_pem) =
-        keygen::import_key_from_ssh(&ssh_pem, passphrase.as_ref().map(|z| z.as_str()))?;
+    let pp = passphrase.as_ref().map(|z| z.as_str());
+    let (pub_pem, priv_pem) = if is_age {
+        pqfile::age::import_identity(&source, pp)?
+    } else {
+        let (pub_pem, priv_pem) = keygen::import_key_from_ssh(&source, pp)?;
+        (pub_pem, zeroize::Zeroizing::new(priv_pem))
+    };
     let fp = keygen::fingerprint_pem(&pub_pem);
     std::fs::create_dir_all(&out)?;
     std::fs::write(&pub_path, pub_pem.as_bytes())?;
     write_private_file(&priv_path, priv_pem.as_bytes())?;
+
+    if is_age {
+        let age_recipient = pqfile::age::pem_to_recipient(&pub_pem)?;
+        if json {
+            println!(
+                "{}",
+                json_object(&[
+                    kv_str("status", "ok"),
+                    kv_str("from", &from.to_string_lossy()),
+                    kv_str("out", &out.to_string_lossy()),
+                    kv_str("fingerprint", &fp),
+                    kv_str("source", "age"),
+                    kv_str("age_recipient", &age_recipient),
+                ])
+            );
+        } else {
+            println!(
+                "Imported:      {} (age post-quantum identity)",
+                from.display()
+            );
+            println!("Saved:         {}", out.display());
+            println!("Fingerprint:   {fp}");
+            println!("age recipient: {age_recipient}");
+            println!("Note:          same X-Wing key as the age identity, usable in both tools.");
+        }
+        return Ok(());
+    }
 
     if json {
         println!(
@@ -251,6 +289,58 @@ pub(crate) fn run_import_key(
     Ok(())
 }
 
+// ── export-age ────────────────────────────────────────────────────────────────
+
+pub(crate) fn run_export_age(
+    key: PathBuf,
+    output: PathBuf,
+    force: bool,
+    json: bool,
+) -> Result<(), PqfileError> {
+    let to_stdout = output.as_os_str() == "-";
+    if to_stdout && json {
+        return Err(PqfileError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--json can't be combined with --output - (the identity itself goes to stdout)",
+        )));
+    }
+    ensure_overwrite_allowed(&output, to_stdout, force)?;
+    let priv_pem = zeroize::Zeroizing::new(std::fs::read_to_string(&key)?);
+    let pp =
+        crate::prompts::maybe_prompt_passphrase(&priv_pem, "Enter passphrase for private key: ")?;
+    let identity_file = pqfile::age::export_identity(&priv_pem, pp.as_ref().map(|z| z.as_str()))?;
+    let age_recipient = identity_file
+        .lines()
+        .find_map(|l| l.strip_prefix("# public key: "))
+        .unwrap_or_default()
+        .to_owned();
+
+    if to_stdout {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        out.write_all(identity_file.as_bytes())?;
+        out.flush()?;
+        return Ok(());
+    }
+    write_private_file(&output, identity_file.as_bytes())?;
+    if json {
+        println!(
+            "{}",
+            json_object(&[
+                kv_str("status", "ok"),
+                kv_str("output", &output.to_string_lossy()),
+                kv_str("age_recipient", &age_recipient),
+            ])
+        );
+    } else {
+        println!("age identity written to {}", output.display());
+        println!("age recipient: {age_recipient}");
+        println!("Note: the identity file is unencrypted, as age identity files are.");
+        println!("      Protect it with `age -p` if it needs a passphrase.");
+    }
+    Ok(())
+}
+
 // ── fingerprint ───────────────────────────────────────────────────────────────
 
 pub(crate) fn run_fingerprint(key: &str, qr: bool, json: bool) -> Result<(), PqfileError> {
@@ -262,6 +352,7 @@ pub(crate) fn run_fingerprint(key: &str, qr: bool, json: bool) -> Result<(), Pqf
 
     let fp = keygen::fingerprint_pem(&pub_pem);
     let recipient_str = pqfile::recipient_string::encode_pubkey(&pub_pem).unwrap_or_default();
+    let age_recipient = pqfile::age::pem_to_recipient(&pub_pem).unwrap_or_default();
 
     if json {
         println!(
@@ -270,12 +361,16 @@ pub(crate) fn run_fingerprint(key: &str, qr: bool, json: bool) -> Result<(), Pqf
                 kv_str("status", "ok"),
                 kv_str("fingerprint", &fp),
                 kv_str("recipient_string", &recipient_str),
+                kv_str("age_recipient", &age_recipient),
             ])
         );
     } else {
         println!("Fingerprint:      {fp}");
         if !recipient_str.is_empty() {
             println!("Recipient string: {recipient_str}");
+        }
+        if !age_recipient.is_empty() {
+            println!("age recipient:    {age_recipient}");
         }
     }
     if qr && !recipient_str.is_empty() {

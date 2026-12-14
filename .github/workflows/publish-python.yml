@@ -73,6 +73,9 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: pqfile-python
+          # Pinned to the version ci.yml tests with; without it the action
+          # installs the newest maturin.
+          maturin-version: v1.16.0
           target: ${{ matrix.platform.target }}
           args: --release --out dist
           manylinux: auto
@@ -118,6 +121,7 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: pqfile-python
+          maturin-version: v1.16.0
           command: sdist
           args: --out dist
 

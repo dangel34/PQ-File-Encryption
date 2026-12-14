@@ -45,8 +45,10 @@ cargo build --release -p pqfile-desktop
 ```powershell
 cd pqfile-gui
 
-# Debug build + live-reload dev server, open http://localhost:8080
-# Compiles fast; WASM is large and unoptimized, fine for UI testing
+# Debug build + dev server, open http://localhost:8080
+# Compiles fast; WASM is large and unoptimized, fine for UI testing.
+# Rebuilds on save, but live reload is off (its inline script would be blocked
+# by the page's CSP), so refresh the browser after a rebuild.
 trunk serve
 
 # Debug build only, no server (output goes to pqfile-gui/dist/)
@@ -55,6 +57,8 @@ trunk build
 # Release build, optimized, small WASM, what you deploy
 trunk build --release
 ```
+
+Every build runs a `post_build` hook (`pqfile-gui/scripts/externalize_inline_scripts.py`, configured in `Trunk.toml`) that moves trunk's inline WASM loader into an external file, so the CSP can forbid inline scripts. It needs Python 3 on `PATH` (`python` on Windows, `python3` elsewhere; standard library only). It fails the build if any inline `<script>` or `on...=` event-handler attribute would be left in the page. Put page JavaScript in `pqfile-gui/bootstrap.js`, never inline in `index.html`.
 
 Serve `dist/` locally to test a build without trunk:
 

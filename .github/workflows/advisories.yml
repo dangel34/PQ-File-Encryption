@@ -6,6 +6,12 @@ name: Advisories
 # day. Advisories only: licenses, bans, and sources cannot change without a
 # commit, so re-checking them nightly is noise. Lives in its own workflow
 # file because a schedule: trigger fires every job in the file it is in.
+#
+# Every lockfile is scanned, not just the root workspace's: the Python, Node
+# and mobile bindings and the fuzz crate are excluded from the workspace and
+# keep their own Cargo.lock, and the bindings ship to PyPI and npm. All of
+# them use the root deny.toml (cargo-deny looks in the manifest's directory
+# and then its parents). The Node binding's package-lock.json gets npm audit.
 on:
   schedule:
     - cron: '0 6 * * *'  # 06:00 UTC daily
@@ -13,11 +19,20 @@ on:
 
 jobs:
   advisories:
-    name: cargo-deny advisories
+    name: cargo-deny advisories (${{ matrix.manifest }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
       issues: write  # for the failure-notification step
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - Cargo.toml
+          - pqfile-python/Cargo.toml
+          - pqfile-node/Cargo.toml
+          - pqfile-mobile/Cargo.toml
+          - fuzz/Cargo.toml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,6 +40,7 @@ jobs:
 
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
+          manifest-path: ${{ matrix.manifest }}
           command: check
           command-arguments: "advisories"
 
@@ -36,10 +52,48 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANIFEST: ${{ matrix.manifest }}
         run: |
           title="Scheduled dependency advisory scan is failing"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          body="The nightly \`cargo deny check advisories\` run failed, most likely a new RustSec advisory against a dependency. See the run log: $run_url"
+          body="The nightly \`cargo deny check advisories\` run failed for \`$MANIFEST\`, most likely a new RustSec advisory against a dependency. See the run log: $run_url"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title \"$title\"" --json number -q '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --label security --body "$body"
+          fi
+
+  npm-audit:
+    name: npm audit (pqfile-node)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write  # for the failure-notification step
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      # Reads package-lock.json only; installs nothing and runs no scripts.
+      - name: npm audit
+        working-directory: pqfile-node
+        run: npm audit --audit-level=moderate
+
+      - name: Open or update tracking issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Scheduled dependency advisory scan is failing"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="The nightly \`npm audit\` run for \`pqfile-node/package-lock.json\` failed, most likely a new advisory against an npm dependency. See the run log: $run_url"
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
             --search "in:title \"$title\"" --json number -q '.[0].number')
           if [ -n "$existing" ]; then

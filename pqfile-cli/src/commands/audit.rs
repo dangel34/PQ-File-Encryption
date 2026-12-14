@@ -23,7 +23,7 @@ use crate::prompts::maybe_prompt_passphrase;
 /// state - see [`AuditTarget::resolve`].
 pub(crate) struct AuditTarget {
     log_path: PathBuf,
-    operator_sk_pem: String,
+    operator_sk_pem: zeroize::Zeroizing<String>,
     operator_sk_passphrase: Option<zeroize::Zeroizing<String>>,
     auditor_pubkey_pem: String,
 }
@@ -49,7 +49,7 @@ impl AuditTarget {
         match (log_path, key_path, recipient) {
             (None, None, None) => Ok(None),
             (Some(log_path), Some(key_path), Some(recipient)) => {
-                let operator_sk_pem = std::fs::read_to_string(&key_path)?;
+                let operator_sk_pem = crate::io_util::read_secret_pem(&key_path)?;
                 let operator_sk_passphrase = maybe_prompt_passphrase(
                     &operator_sk_pem,
                     "Enter passphrase for audit signing key: ",
@@ -146,7 +146,7 @@ pub(crate) fn run_audit_verify(
     expect_tip: Option<&str>,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let auditor_sk_pem = std::fs::read_to_string(auditor_key)?;
+    let auditor_sk_pem = crate::io_util::read_secret_pem(auditor_key)?;
     let auditor_sk_passphrase = maybe_prompt_passphrase(
         &auditor_sk_pem,
         "Enter passphrase for auditor private key: ",

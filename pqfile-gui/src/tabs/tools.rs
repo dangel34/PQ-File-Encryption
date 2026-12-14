@@ -120,6 +120,110 @@ impl PqfileApp {
         show_status(ui, &self.repassphrase_status, dark);
     }
 
+    /// Exports an X-Wing private key as an age identity file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn show_age_export_section(&mut self, ui: &mut egui::Ui, dark: bool) {
+        section_label(ui, "EXPORT AN X-WING KEY TO AGE", dark);
+        ui.label(
+            RichText::new(
+                "Saves an X-Wing private key as an age identity file \
+                 (AGE-SECRET-KEY-PQ-1…) that age and rage can use with -d -i. \
+                 It is the same key, not a copy. Like every age identity file \
+                 it is saved unencrypted: protect it with `age -p` if it needs \
+                 a passphrase.",
+            )
+            .size(12.0)
+            .color(c_subtext(dark)),
+        );
+        ui.add_space(6.0);
+        let mut submitted = false;
+        card(ui, c_card(dark), c_surface1(dark), |ui| {
+            file_row(
+                ui,
+                "X-Wing private key (.pem)",
+                &mut self.age_export_key,
+                "PEM",
+                &["pem"],
+                dark,
+            );
+            ui.add_space(4.0);
+            submitted = passphrase_row(
+                ui,
+                "Key passphrase:",
+                &mut self.age_export_passphrase,
+                &mut self.age_export_passphrase_visible,
+                "Only if the key is passphrase-protected",
+                dark,
+            );
+        });
+        ui.add_space(8.0);
+
+        let ready = self.age_export_key.loaded();
+        if ui
+            .add_enabled(
+                ready,
+                egui::Button::new(
+                    RichText::new("📤  Export to age…")
+                        .size(14.0)
+                        .color(c_chrome(dark))
+                        .strong(),
+                )
+                .fill(c_accent(dark))
+                .min_size(Vec2::new(180.0, 32.0)),
+            )
+            .on_disabled_hover_text("Load an X-Wing private key first.")
+            .clicked()
+            || (ready && submitted)
+        {
+            self.do_age_export();
+        }
+
+        show_status(ui, &self.age_export_status, dark);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn do_age_export(&mut self) {
+        let Some(key_pem) = self.age_export_key.as_str() else {
+            self.age_export_status =
+                OpStatus::Err("Load an X-Wing private key file first.".to_owned());
+            return;
+        };
+        let pp =
+            (!self.age_export_passphrase.is_empty()).then(|| self.age_export_passphrase.as_str());
+        // Convert before asking where to save, so a wrong key or passphrase
+        // fails without a pointless save dialog.
+        let identity = match pqfile::age::export_identity(key_pem, pp) {
+            Ok(identity) => identity,
+            Err(e) => {
+                self.age_export_status = OpStatus::Err(e.to_string());
+                return;
+            }
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save age identity file")
+            .set_file_name("age-identity.txt")
+            .add_filter("age identity", &["txt"])
+            .save_file()
+        else {
+            return;
+        };
+        match crate::widgets::atomic_write_private(&path, identity.as_bytes()) {
+            Ok(()) => {
+                let recipient = identity
+                    .lines()
+                    .find_map(|l| l.strip_prefix("# public key: "))
+                    .unwrap_or_default();
+                self.age_export_status = OpStatus::Ok(format!(
+                    "age identity saved to {}\nage recipient: {recipient}\n\
+                     The file is unencrypted; protect it with `age -p` if needed.",
+                    path.display()
+                ));
+                self.age_export_passphrase.zeroize();
+            }
+            Err(e) => self.age_export_status = OpStatus::Err(e.to_string()),
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn do_repassphrase(&mut self) {
         if *self.repassphrase_new_passphrase != *self.repassphrase_new_passphrase_confirm {
@@ -482,7 +586,11 @@ impl PqfileApp {
 
     fn do_clipboard_decrypt(&mut self) {
         self.clipboard_last_used = Some(crate::types::current_unix_secs());
-        let priv_pem = match self.clipboard_privkey.as_str().map(str::to_owned) {
+        let priv_pem = match self
+            .clipboard_privkey
+            .as_str()
+            .map(|s| zeroize::Zeroizing::new(s.to_owned()))
+        {
             Some(s) => s,
             None => {
                 self.clipboard_dec_status = OpStatus::Err("Load a private key first.".to_owned());

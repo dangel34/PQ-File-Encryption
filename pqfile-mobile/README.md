@@ -33,8 +33,10 @@ mirroring the Python/Node.js suites - see `tests/roundtrip.rs`), and
 
 ## Layout
 
-- `src/lib.rs` - the exported interface: `keygen`, `keygen_hybrid`,
-  `encrypt_bytes`, `decrypt_bytes`, `encrypt_file`, `decrypt_file`, all
+- `src/lib.rs` - the exported interface: `keygen`, `keygen_xwing`, `keygen_hybrid`,
+  `encrypt_bytes`, `decrypt_bytes`, `encrypt_file`, `decrypt_file`, the age key
+  conversions `import_age_identity`, `export_age_identity`, `age_recipient` and
+  `age_recipient_to_pem` (age post-quantum keys are X-Wing keys), all
   `#[uniffi::export]`-annotated plain Rust functions (the single-recipient
   streaming path, same as the Python/Node.js bindings) plus a `KeyPair`
   record and a `PqfileMobileError` error type.
@@ -86,7 +88,8 @@ distribute via Swift Package Manager.
 ## Scope
 
 This wraps `pqfile::encrypt`/`pqfile::decrypt`'s single-recipient streaming
-path only (`keygen`/`keygen_hybrid`/`encrypt_bytes`/`decrypt_bytes`/`encrypt_file`/`decrypt_file`),
+path only (`keygen`/`keygen_xwing`/`keygen_hybrid`/`encrypt_bytes`/`decrypt_bytes`/`encrypt_file`/`decrypt_file`,
+plus the age key conversions),
 matching the Python and Node.js bindings. Multi-recipient encryption,
 signing/`signcrypt`, Shamir sharing, and certificates are not yet exposed
 here - see `docs/ROADMAP.md`, "Python, Node.js, and mobile bindings", for

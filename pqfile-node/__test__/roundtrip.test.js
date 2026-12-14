@@ -24,6 +24,44 @@ test("hybrid X25519 + ML-KEM-768 round-trip", async () => {
   assert.deepEqual(await pqfile.decryptBytes(privateKey, ciphertext), plaintext);
 });
 
+test("X-Wing round-trip", async () => {
+  const { publicKey, privateKey } = await pqfile.keygenXwing();
+  assert.ok(publicKey.includes("X-WING PUBLIC KEY"));
+  const plaintext = Buffer.from("X-Wing: ML-KEM-768 + X25519");
+  const ciphertext = await pqfile.encryptBytes(publicKey, plaintext);
+  assert.deepEqual(await pqfile.decryptBytes(privateKey, ciphertext), plaintext);
+});
+
+test("age interop", async () => {
+  // age 0.13's reference key pair converts byte for byte.
+  const vector = await fs.readFile(
+    path.join(__dirname, "..", "..", "pqfile", "tests", "data", "age_pq_vector.txt"),
+    "utf8",
+  );
+  const [identity, recipient] = vector
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+  const { publicKey, privateKey } = await pqfile.importAgeIdentity(identity);
+  assert.equal(pqfile.ageRecipient(publicKey), recipient);
+  assert.equal(pqfile.ageRecipientToPem(recipient), publicKey);
+  const exported = await pqfile.exportAgeIdentity(privateKey);
+  assert.ok(exported.split("\n").includes(identity));
+
+  const ciphertext = await pqfile.encryptBytes(pqfile.ageRecipientToPem(recipient), Buffer.from("age"));
+  assert.deepEqual(await pqfile.decryptBytes(privateKey, ciphertext), Buffer.from("age"));
+
+  // Passphrase-protected keys round-trip.
+  const xw = await pqfile.keygenXwing("pw");
+  const ex = await pqfile.exportAgeIdentity(xw.privateKey, "pw");
+  assert.equal((await pqfile.importAgeIdentity(ex)).publicKey, xw.publicKey);
+
+  // Only X-Wing keys convert.
+  const ml = await pqfile.keygen();
+  assert.throws(() => pqfile.ageRecipient(ml.publicKey));
+  await assert.rejects(() => pqfile.exportAgeIdentity(ml.privateKey));
+});
+
 test("passphrase-protected key", async () => {
   const passphrase = "correct horse battery staple";
   const { publicKey, privateKey } = await pqfile.keygen(undefined, passphrase);

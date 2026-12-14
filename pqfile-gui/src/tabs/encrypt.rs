@@ -1191,7 +1191,9 @@ impl PqfileApp {
                     .on_hover_text(
                         "Writes a separate Reed-Solomon parity file alongside the output \
                              (named <output>.fec), protecting against bit rot on cold storage - \
-                             corrects up to ~3% random byte corruption per block. Does not help \
+                             rebuilds up to 64 damaged 256-byte shards per 256 KiB (a bad \
+                             sector, a scratch, a truncated tail). Adds about 8% to the size. \
+                             Does not help \
                              against deliberate tampering, which the normal authentication \
                              already detects and rejects regardless of this setting.",
                     );

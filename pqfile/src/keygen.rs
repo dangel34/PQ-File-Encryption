@@ -11,6 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::PqfileError;
 use crate::format::{
     HYBRID_EK_LEN_768, HYBRID_SEED_LEN_768, KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768,
+    KEM_VARIANT_XWING, XWING_SEED_LEN,
 };
 use crate::hardware;
 use crate::kem_backend::{ActiveKemBackend, KemBackend, KemSize};
@@ -32,8 +33,13 @@ pub(crate) const PUB_TAG_HYBRID_768: &str = "X25519+ML-KEM-768 PUBLIC KEY";
 pub(crate) const PRIV_TAG_HYBRID_768: &str = "X25519+ML-KEM-768 PRIVATE KEY";
 pub(crate) const PRIV_ENC_TAG_HYBRID_768: &str = "X25519+ML-KEM-768 ENCRYPTED PRIVATE KEY";
 
+pub(crate) const PUB_TAG_XWING: &str = "X-WING PUBLIC KEY";
+pub(crate) const PRIV_TAG_XWING: &str = "X-WING PRIVATE KEY";
+pub(crate) const PRIV_ENC_TAG_XWING: &str = "X-WING ENCRYPTED PRIVATE KEY";
+
 /// Generates a key pair and writes it to `out_dir`.
-/// `level` must be 768 or 1024. Set `hybrid` for X25519+ML-KEM-768 hybrid mode.
+/// `level` is 512, 768, 1024 or [`KEM_VARIANT_XWING`].
+/// Set `hybrid` for the older X25519+ML-KEM-768 hybrid mode (ignores `level`).
 /// Returns the SHA3-256 fingerprint of the public key (first 16 bytes, colon-separated hex).
 /// Errors with `OutputExists` if either key file already exists and `force` is false.
 /// If `passphrase` is `Some`, the private key is encrypted before writing.
@@ -74,7 +80,8 @@ pub fn keygen(
 }
 
 /// Generates a key pair and returns the PEM strings.
-/// `level` must be 512, 768, or 1024.
+/// `level` is 512, 768, 1024 or [`KEM_VARIANT_XWING`]
+/// (0x0302), the KEM variant id the key will encrypt with.
 /// If `passphrase` is `Some`, the private key PEM uses the encrypted tag.
 #[must_use = "keygen result must be used"]
 pub fn keygen_bytes(level: u16, passphrase: Option<&str>) -> Result<(String, String), PqfileError> {
@@ -82,6 +89,7 @@ pub fn keygen_bytes(level: u16, passphrase: Option<&str>) -> Result<(String, Str
         KEM_VARIANT_512 => keygen_bytes_512(passphrase),
         KEM_VARIANT_768 => keygen_bytes_768(passphrase),
         KEM_VARIANT_1024 => keygen_bytes_1024(passphrase),
+        KEM_VARIANT_XWING => keygen_bytes_xwing(passphrase),
         _ => Err(PqfileError::UnsupportedKem(level)),
     }
 }
@@ -128,7 +136,8 @@ pub fn import_key_from_ssh(
 
 /// Parses an unencrypted OpenSSH ed25519 private key and returns the 32-byte seed.
 fn extract_ssh_ed25519_seed(pem_str: &str) -> Result<Zeroizing<[u8; 32]>, PqfileError> {
-    let parsed = pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let parsed =
+        crate::secret_pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
     if parsed.tag() != "OPENSSH PRIVATE KEY" {
         return Err(PqfileError::InvalidPem(format!(
             "expected OPENSSH PRIVATE KEY, got {}",
@@ -294,9 +303,41 @@ pub fn keygen_bytes_hybrid_768(passphrase: Option<&str>) -> Result<(String, Stri
         let body = passphrase::encrypt_hybrid_seed(&priv_seed, pp)?;
         pem::encode(&Pem::new(PRIV_ENC_TAG_HYBRID_768, body))
     } else {
-        pem::encode(&Pem::new(PRIV_TAG_HYBRID_768, priv_seed.to_vec()))
+        crate::secret_pem::encode(PRIV_TAG_HYBRID_768, &priv_seed[..])
     };
 
+    Ok((pub_pem, priv_pem))
+}
+
+/// Generates an X-Wing (ML-KEM-768 + X25519) key pair and returns
+/// `(pub_pem, priv_pem)`. Public key body: ML-KEM-768 EK (1184) || X25519
+/// pubkey (32) = 1216 bytes, X-Wing's own encoding (the same bytes age's
+/// `age1pq1` recipients carry). Private key body: the 32-byte X-Wing seed.
+///
+/// X-Wing is the recommended hybrid: unlike the older X25519+ML-KEM-768
+/// mode, its combiner binds the X25519 ciphertext and public key, and it is
+/// a standardisation-track construction shared with age and HPKE.
+#[must_use = "keygen result must be used"]
+pub fn keygen_bytes_xwing(passphrase: Option<&str>) -> Result<(String, String), PqfileError> {
+    let seed = crate::xwing::random_seed()?;
+    xwing_pems_from_seed(&seed, passphrase)
+}
+
+/// Builds the X-Wing PEM pair for an existing seed.
+pub(crate) fn xwing_pems_from_seed(
+    seed: &[u8; XWING_SEED_LEN],
+    passphrase: Option<&str>,
+) -> Result<(String, String), PqfileError> {
+    let pub_pem = pem::encode(&Pem::new(
+        PUB_TAG_XWING,
+        crate::xwing::ek_bytes_from_seed(seed)?,
+    ));
+    let priv_pem = if let Some(pp) = passphrase {
+        let body = passphrase::encrypt_xwing_seed(seed, pp)?;
+        pem::encode(&Pem::new(PRIV_ENC_TAG_XWING, body))
+    } else {
+        crate::secret_pem::encode(PRIV_TAG_XWING, seed)
+    };
     Ok((pub_pem, priv_pem))
 }
 
@@ -318,7 +359,7 @@ fn encode_private_key(
         let body = passphrase::encrypt_seed(&seed_arr, pp)?;
         Ok(pem::encode(&Pem::new(enc_tag, body)))
     } else {
-        Ok(pem::encode(&Pem::new(plain_tag, seed_bytes.to_vec())))
+        Ok(crate::secret_pem::encode(plain_tag, seed_bytes))
     }
 }
 
@@ -333,15 +374,17 @@ pub fn fingerprint(raw_bytes: &[u8]) -> String {
         .join(":")
 }
 
-/// Returns true if `pem_str` uses an encrypted private key tag (512, 768, 1024, or hybrid).
+/// Returns true if `pem_str` uses an encrypted private key tag (512, 768,
+/// 1024, hybrid or X-Wing).
 #[must_use]
 pub fn is_encrypted_key(pem_str: &str) -> bool {
-    pem::parse(pem_str)
+    crate::secret_pem::parse(pem_str)
         .map(|p| {
             p.tag() == PRIV_ENC_TAG_512
                 || p.tag() == PRIV_ENC_TAG
                 || p.tag() == PRIV_ENC_TAG_1024
                 || p.tag() == PRIV_ENC_TAG_HYBRID_768
+                || p.tag() == PRIV_ENC_TAG_XWING
         })
         .unwrap_or(false)
 }
@@ -349,7 +392,7 @@ pub fn is_encrypted_key(pem_str: &str) -> bool {
 /// Returns true if `pem_str` is a hardware key reference stub (any key type).
 #[must_use]
 pub fn is_hardware_key(pem_str: &str) -> bool {
-    pem::parse(pem_str)
+    crate::secret_pem::parse(pem_str)
         .map(|p| hardware::is_hardware_tag(p.tag()))
         .unwrap_or(false)
 }
@@ -422,6 +465,13 @@ pub fn keygen_bytes_hardware(level: u16, label: &str) -> Result<(String, String)
                 Ok(ActiveKemBackend::ek_from_seed(KemSize::Kem1024, arr))
             })
         }
+        KEM_VARIANT_XWING => hw_keygen_inner(
+            label,
+            XWING_SEED_LEN,
+            hardware::HW_TAG_XWING,
+            PUB_TAG_XWING,
+            crate::xwing::ek_bytes_from_seed,
+        ),
         _ => Err(PqfileError::UnsupportedKem(level)),
     }
 }
@@ -474,7 +524,8 @@ fn hw_keygen_inner(
 /// Returns `"unknown"` if the PEM is invalid.
 #[must_use]
 pub fn fingerprint_pem(pem_str: &str) -> String {
-    pem::parse(pem_str)
+    // May be handed a private key, so parse it as one.
+    crate::secret_pem::parse(pem_str)
         .map(|p| fingerprint(p.contents()))
         .unwrap_or_else(|_| "unknown".to_owned())
 }

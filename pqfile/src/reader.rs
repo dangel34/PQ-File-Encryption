@@ -12,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::decrypt::decapsulate_stream_init;
 use crate::error::PqfileError;
-use crate::format::{chunk_nonce, fill_chunk, make_chunk_aad, BASE_NONCE_LEN};
+use crate::format::{chunk_nonce, fill_chunk_vec, make_chunk_aad, BASE_NONCE_LEN};
 
 /// Metadata read from the `.pqf` header.
 #[non_exhaustive]
@@ -57,6 +57,7 @@ enum ReaderState<R: Read> {
 pub struct PqfReader<R: Read> {
     info: PqfInfo,
     state: ReaderState<R>,
+    recipient_key_hash: [u8; 32],
 }
 
 impl<R: Read> PqfReader<R> {
@@ -68,6 +69,7 @@ impl<R: Read> PqfReader<R> {
         passphrase: Option<&str>,
     ) -> Result<Self, PqfileError> {
         let state_init = decapsulate_stream_init(&mut reader, privkey_pem, passphrase)?;
+        let recipient_key_hash = state_init.recipient_key_hash;
 
         let info = PqfInfo {
             version: state_init.version,
@@ -81,15 +83,15 @@ impl<R: Read> PqfReader<R> {
         } else {
             let chunk_size = state_init.chunk_size;
             let max_ct = chunk_size + 16;
-            let mut current_ct = vec![0u8; max_ct];
-            let current_ct_len = fill_chunk(&mut reader, &mut current_ct)?;
+            let mut current_ct = Vec::new();
+            let current_ct_len = fill_chunk_vec(&mut reader, &mut current_ct, max_ct)?;
 
             if current_ct_len == 0 {
                 return Err(PqfileError::DecryptionFailure);
             }
 
-            let mut next_ct = vec![0u8; max_ct];
-            let next_ct_len = fill_chunk(&mut reader, &mut next_ct)?;
+            let mut next_ct = Vec::new();
+            let next_ct_len = fill_chunk_vec(&mut reader, &mut next_ct, max_ct)?;
 
             let base_nonce: [u8; BASE_NONCE_LEN] =
                 state_init.nonce[..BASE_NONCE_LEN].try_into().unwrap();
@@ -111,7 +113,18 @@ impl<R: Read> PqfReader<R> {
             }
         };
 
-        Ok(PqfReader { info, state })
+        Ok(PqfReader {
+            info,
+            state,
+            recipient_key_hash,
+        })
+    }
+
+    /// SHA3-256 of the public key belonging to the private key that opened
+    /// this file. Signcrypt checks the sender signature against it, so a
+    /// signature made for someone else's key doesn't verify here.
+    pub(crate) fn recipient_key_hash(&self) -> &[u8; 32] {
+        &self.recipient_key_hash
     }
 
     /// Returns the header metadata for this file.
@@ -221,8 +234,7 @@ impl<R: Read> Read for PqfReader<R> {
                     *current_ct_len = *next_ct_len;
 
                     let max_ct = *chunk_size + 16;
-                    next_ct.resize(max_ct, 0);
-                    *next_ct_len = fill_chunk(inner, &mut next_ct[..max_ct])
+                    *next_ct_len = fill_chunk_vec(inner, next_ct, max_ct)
                         .map_err(|e| io::Error::other(e.to_string()))?;
                 }
 

@@ -355,6 +355,13 @@ impl PqfileApp {
                 self.show_repassphrase_section(ui, dark);
             });
         ui.add_space(8.0);
+        egui::CollapsingHeader::new("📤  Export to age")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                self.show_age_export_section(ui, dark);
+            });
+        ui.add_space(8.0);
         egui::CollapsingHeader::new("🚫  Revoke Key")
             .default_open(false)
             .show(ui, |ui| {
@@ -383,13 +390,14 @@ impl PqfileApp {
         }
     }
 
-    /// Switch to the Keygen tab pre-filled with the key's label so the user can
-    /// generate a replacement key with the same name.
+    /// Switch to the Keygen tab pre-filled with a new label derived from the
+    /// key's, so the user can generate a replacement. Not the same label: the
+    /// credential store refuses to overwrite an existing key, since that would
+    /// destroy the old seed and every file encrypted to it.
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_renew(&mut self, i: usize) {
         use crate::types::Tab;
-        // Pre-fill keygen hardware label and switch tab.
-        self.keygen_hardware_label = self.keys[i].label.clone();
+        self.keygen_hardware_label = renewed_label(&self.keys[i].label);
         self.tab = Tab::Keygen;
     }
 
@@ -406,6 +414,40 @@ impl PqfileApp {
                 self.tab = Tab::Decrypt;
             }
         }
+    }
+}
+
+/// The label a renewed hardware key gets: `name-2` for `name`, `name-3` for
+/// `name-2`, and so on. The credential store refuses a label that's taken,
+/// so the old key (and the files encrypted to it) survives the renewal.
+#[cfg(not(target_arch = "wasm32"))]
+fn renewed_label(label: &str) -> String {
+    if let Some((stem, digits)) = label.rsplit_once('-') {
+        // Only a plain number with no leading zero counts as a counter.
+        if !stem.is_empty() && !digits.starts_with('0') {
+            if let Ok(n) = digits.parse::<u32>() {
+                if n < u32::MAX {
+                    return format!("{stem}-{}", n + 1);
+                }
+            }
+        }
+    }
+    format!("{label}-2")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod renew_tests {
+    use super::renewed_label;
+
+    #[test]
+    fn renewed_labels_never_reuse_the_old_one() {
+        assert_eq!(renewed_label("work"), "work-2");
+        assert_eq!(renewed_label("work-2"), "work-3");
+        assert_eq!(renewed_label("work-key-9"), "work-key-10");
+        assert_eq!(renewed_label("backup-2026"), "backup-2027");
+        assert_eq!(renewed_label("-5"), "-5-2");
+        assert_eq!(renewed_label("x-"), "x--2");
+        assert_eq!(renewed_label("x-007"), "x-007-2");
     }
 }
 
@@ -526,7 +568,9 @@ fn key_entry_row(
                             .fill(c_surface0(dark))
                             .min_size(Vec2::new(70.0, 24.0)),
                     )
-                    .on_hover_text("Open Keygen tab pre-filled with this key's label")
+                    .on_hover_text(
+                        "Open the Keygen tab to make a replacement key under a new label                          (this key's label plus a number). The old key is kept, so files                          encrypted to it stay readable.",
+                    )
                     .clicked()
                 {
                     action = Some(KeyAction::Renew(i));

@@ -2,13 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa65, Signature, Signer,
-    SigningKey, Verifier, VerifyingKey,
+    EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa65, Signature, SigningKey,
+    VerifyingKey,
 };
 use pem::Pem;
-use slh_dsa::signature::{
-    Keypair as SlhKeypairTrait, Signer as SlhSignerTrait, Verifier as SlhVerifierTrait,
-};
+use slh_dsa::signature::Keypair as SlhKeypairTrait;
 use slh_dsa::Shake192f;
 use zeroize::Zeroizing;
 
@@ -39,6 +37,47 @@ pub(crate) const SLH_VK_LEN: usize = 2 * SLH_N;
 /// `slh_keygen_internal`), which also revalidates PK.root on every load.
 pub(crate) const SLH_SK_SEED_LEN: usize = 3 * SLH_N;
 const SLH_SIG_LEN: usize = 35664;
+
+/// What a signature vouches for. Each domain signs under its own FIPS 204 /
+/// FIPS 205 context string, so a signature made for one purpose never
+/// verifies for another: a detached file signature can't double as a
+/// certificate or a revocation list, and vice versa, even when the signed
+/// bytes are identical (an attacker who gets a CA key to sign a file whose
+/// contents are a certificate body gains nothing). The context strings are
+/// fixed parts of the format.
+///
+/// Signatures made by pqfile before contexts were introduced (empty context)
+/// don't verify in any domain; verification reports
+/// [`PqfileError::SignatureFromOlderVersion`] for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SigDomain {
+    /// A detached signature over a file's bytes (`pqfile sign`).
+    File,
+    /// A public key certificate body ([`crate::cert`]).
+    Certificate,
+    /// A certificate revocation list body ([`crate::cert`]).
+    Revocation,
+    /// The sender signature inside a signcrypted file: covers the recipient's
+    /// public key as well as the plaintext ([`crate::signcrypt`]).
+    Signcrypt,
+    /// An encrypted audit log record ([`crate::audit`]).
+    AuditLog,
+}
+
+impl SigDomain {
+    /// The FIPS 204 / FIPS 205 context string for this domain.
+    #[must_use]
+    pub fn context(self) -> &'static [u8] {
+        match self {
+            SigDomain::File => b"pqfile-v1/file-signature",
+            SigDomain::Certificate => b"pqfile-v1/certificate",
+            SigDomain::Revocation => b"pqfile-v1/revocation-list",
+            SigDomain::Signcrypt => b"pqfile-v1/signcrypt",
+            SigDomain::AuditLog => b"pqfile-v1/audit-record",
+        }
+    }
+}
 
 /// Signature algorithm selector for key generation.
 ///
@@ -133,7 +172,7 @@ fn slh_dsa_keygen_bytes(passphrase: Option<&str>) -> Result<SignKeygenResult, Pq
         let body = passphrase::encrypt_slh_signing_seed(&seed, pp)?;
         pem::encode(&Pem::new(SLH_SK_ENC_TAG, body))
     } else {
-        pem::encode(&Pem::new(SLH_SK_TAG, seed.to_vec()))
+        crate::secret_pem::encode(SLH_SK_TAG, &seed[..])
     };
 
     let vk_fingerprint = crate::keygen::fingerprint(&vk_bytes);
@@ -168,7 +207,7 @@ fn ml_dsa_keygen_bytes(passphrase: Option<&str>) -> Result<SignKeygenResult, Pqf
         let body = passphrase::encrypt_signing_seed(&seed_arr, pp)?;
         pem::encode(&Pem::new(SK_ENC_TAG, body))
     } else {
-        pem::encode(&Pem::new(SK_TAG, seed_bytes.to_vec()))
+        crate::secret_pem::encode(SK_TAG, seed_bytes)
     };
 
     let vk_fingerprint = crate::keygen::fingerprint(vk_bytes);
@@ -323,24 +362,46 @@ pub fn sign_keygen_hardware_bytes_with_algorithm(
     })
 }
 
-/// Signs `data` with the signing key in `sk_pem` and returns the raw signature
-/// bytes. The algorithm (ML-DSA-65 or SLH-DSA-SHAKE-192f) is determined by the
-/// key's PEM tag.
+/// Signs `data` as a detached file signature ([`SigDomain::File`]) with the
+/// signing key in `sk_pem` and returns the raw signature bytes. The algorithm
+/// (ML-DSA-65 or SLH-DSA-SHAKE-192f) is determined by the key's PEM tag.
+/// For any other purpose use [`sign_bytes_in`] with the matching domain.
 #[must_use = "sign result must be used"]
 pub fn sign_bytes(
     sk_pem: &str,
     data: &[u8],
     passphrase: Option<&str>,
 ) -> Result<Vec<u8>, PqfileError> {
+    sign_bytes_in(SigDomain::File, sk_pem, data, passphrase)
+}
+
+/// Signs `data` for `domain` (see [`SigDomain`]) and returns the raw
+/// signature bytes. Both algorithms sign deterministically, as before.
+#[must_use = "sign result must be used"]
+pub fn sign_bytes_in(
+    domain: SigDomain,
+    sk_pem: &str,
+    data: &[u8],
+    passphrase: Option<&str>,
+) -> Result<Vec<u8>, PqfileError> {
+    let ctx = domain.context();
+    // Only fails for a context over 255 bytes (ours are fixed and short) or,
+    // for ML-DSA, a rejection-sampling loop that never terminates in practice.
+    let failed = || PqfileError::Io(std::io::Error::other("signing failed"));
     match parse_signing_key(sk_pem, passphrase)? {
         AnySigningKey::MlDsa(sk) => {
-            let sig: Signature<MlDsa65> = sk.sign(data);
+            let sig: Signature<MlDsa65> = sk
+                .expanded_key()
+                .sign_deterministic(data, ctx)
+                .map_err(|_| failed())?;
             let encoded: EncodedSignature<MlDsa65> = sig.encode();
             let bytes: &[u8] = encoded.as_ref();
             Ok(bytes.to_vec())
         }
         AnySigningKey::SlhDsa(sk) => {
-            let sig = SlhSignerTrait::sign(&*sk, data);
+            let sig = sk
+                .try_sign_with_context(data, ctx, None)
+                .map_err(|_| failed())?;
             Ok(sig.to_vec())
         }
     }
@@ -371,11 +432,57 @@ fn sig_tag_for_len(len: usize) -> &'static str {
     }
 }
 
-/// Verifies `sig_bytes` against `data` using the verifying key in `vk_pem`.
-/// The algorithm (ML-DSA-65 or SLH-DSA-SHAKE-192f) is determined by the key's
-/// PEM tag.
+/// Verifies a detached file signature ([`SigDomain::File`]): `sig_bytes`
+/// against `data`, using the verifying key in `vk_pem`. The algorithm
+/// (ML-DSA-65 or SLH-DSA-SHAKE-192f) is determined by the key's PEM tag.
+/// For any other purpose use [`verify_bytes_in`] with the matching domain.
 #[must_use = "verify result must be used"]
 pub fn verify_bytes(vk_pem: &str, data: &[u8], sig_bytes: &[u8]) -> Result<(), PqfileError> {
+    verify_bytes_in(SigDomain::File, vk_pem, data, sig_bytes)
+}
+
+/// Verifies `sig_bytes` over `data` for `domain` (see [`SigDomain`]).
+///
+/// A signature made for a different domain fails with
+/// [`PqfileError::SignatureVerificationFailed`]. One made by a pqfile
+/// version before domain separation (empty context) fails with
+/// [`PqfileError::SignatureFromOlderVersion`], so the user knows to re-sign
+/// rather than suspect tampering; such signatures are never accepted.
+#[must_use = "verify result must be used"]
+pub fn verify_bytes_in(
+    domain: SigDomain,
+    vk_pem: &str,
+    data: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), PqfileError> {
+    match verify_with_context(vk_pem, domain.context(), data, sig_bytes) {
+        Err(PqfileError::SignatureVerificationFailed)
+            if verify_with_context(vk_pem, &[], data, sig_bytes).is_ok() =>
+        {
+            Err(PqfileError::SignatureFromOlderVersion)
+        }
+        other => other,
+    }
+}
+
+/// Verifies a plain FIPS 204 / FIPS 205 signature with the empty context
+/// string. pqfile itself never signs this way (see [`SigDomain`]); this is
+/// for checking signatures from other tools and published test vectors.
+#[must_use = "verify result must be used"]
+pub fn verify_bytes_without_context(
+    vk_pem: &str,
+    data: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), PqfileError> {
+    verify_with_context(vk_pem, &[], data, sig_bytes)
+}
+
+fn verify_with_context(
+    vk_pem: &str,
+    ctx: &[u8],
+    data: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), PqfileError> {
     let p = pem::parse(vk_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
     match p.tag() {
         VK_TAG => {
@@ -385,8 +492,11 @@ pub fn verify_bytes(vk_pem: &str, data: &[u8], sig_bytes: &[u8]) -> Result<(), P
             }
             let sig = Signature::<MlDsa65>::try_from(sig_bytes)
                 .map_err(|_| PqfileError::InvalidSignature)?;
-            vk.verify(data, &sig)
-                .map_err(|_| PqfileError::SignatureVerificationFailed)
+            if vk.verify_with_context(data, ctx, &sig) {
+                Ok(())
+            } else {
+                Err(PqfileError::SignatureVerificationFailed)
+            }
         }
         SLH_VK_TAG => {
             let vk_bytes = p.contents();
@@ -403,7 +513,7 @@ pub fn verify_bytes(vk_pem: &str, data: &[u8], sig_bytes: &[u8]) -> Result<(), P
             }
             let sig = slh_dsa::Signature::<Shake192f>::try_from(sig_bytes)
                 .map_err(|_| PqfileError::InvalidSignature)?;
-            SlhVerifierTrait::verify(&vk, data, &sig)
+            vk.try_verify_with_context(data, ctx, &sig)
                 .map_err(|_| PqfileError::SignatureVerificationFailed)
         }
         tag => Err(PqfileError::InvalidPem(format!(
@@ -446,6 +556,22 @@ pub fn default_sig_path(input: &Path) -> PathBuf {
     p
 }
 
+/// Signs with the empty context, the way pqfile did before [`SigDomain`].
+/// Test-only: lets tests produce the "older version" signatures that
+/// verification must now refuse.
+#[cfg(test)]
+pub(crate) fn sign_without_context_for_tests(sk_pem: &str, data: &[u8]) -> Vec<u8> {
+    match parse_signing_key(sk_pem, None).unwrap() {
+        AnySigningKey::MlDsa(sk) => {
+            let sig: Signature<MlDsa65> = sk.expanded_key().sign_deterministic(data, &[]).unwrap();
+            let encoded: EncodedSignature<MlDsa65> = sig.encode();
+            let bytes: &[u8] = encoded.as_ref();
+            bytes.to_vec()
+        }
+        AnySigningKey::SlhDsa(sk) => sk.try_sign_with_context(data, &[], None).unwrap().to_vec(),
+    }
+}
+
 /// A parsed signing key of either supported algorithm.
 enum AnySigningKey {
     MlDsa(Box<SigningKey<MlDsa65>>),
@@ -467,7 +593,8 @@ fn parse_signing_key(
     pem_str: &str,
     passphrase: Option<&str>,
 ) -> Result<AnySigningKey, PqfileError> {
-    let p = pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let p =
+        crate::secret_pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
 
     match p.tag() {
         // Hardware stubs: load seed from OS credential store.
@@ -934,5 +1061,95 @@ mod tests {
         let sk_pem = fs::read_to_string(dir.path().join("sign_privkey.pem")).unwrap();
         let p = pem::parse(&sk_pem).unwrap();
         assert_eq!(p.tag(), SK_ENC_TAG);
+    }
+
+    fn both_algorithms() -> Vec<SignKeygenResult> {
+        vec![
+            sign_keygen_bytes(None).unwrap(),
+            sign_keygen_bytes_with_algorithm(SigAlgorithm::SlhDsaShake192f, None).unwrap(),
+        ]
+    }
+
+    /// A signature made for one purpose never verifies for another, for
+    /// every pair of domains and both algorithms.
+    #[test]
+    fn signatures_do_not_cross_domains() {
+        let domains = [
+            SigDomain::File,
+            SigDomain::Certificate,
+            SigDomain::Revocation,
+            SigDomain::Signcrypt,
+            SigDomain::AuditLog,
+        ];
+        let msg = b"the same bytes in every domain";
+        for r in both_algorithms() {
+            for &signed_as in &domains {
+                let sig = sign_bytes_in(signed_as, &r.sk_pem, msg, None).unwrap();
+                for &checked_as in &domains {
+                    let res = verify_bytes_in(checked_as, &r.vk_pem, msg, &sig);
+                    if signed_as == checked_as {
+                        res.unwrap();
+                    } else {
+                        assert!(
+                            matches!(res, Err(PqfileError::SignatureVerificationFailed)),
+                            "{signed_as:?} signature accepted as {checked_as:?}"
+                        );
+                    }
+                }
+                // And never as a plain FIPS signature with no context.
+                assert!(verify_bytes_without_context(&r.vk_pem, msg, &sig).is_err());
+            }
+        }
+    }
+
+    /// Context strings are distinct and within the FIPS 204/205 limit.
+    #[test]
+    fn domain_contexts_are_distinct() {
+        let all = [
+            SigDomain::File,
+            SigDomain::Certificate,
+            SigDomain::Revocation,
+            SigDomain::Signcrypt,
+            SigDomain::AuditLog,
+        ];
+        let set: std::collections::HashSet<_> = all.iter().map(|d| d.context()).collect();
+        assert_eq!(set.len(), all.len());
+        assert!(all
+            .iter()
+            .all(|d| !d.context().is_empty() && d.context().len() <= 255));
+    }
+
+    /// Signatures from before domain separation are refused with a specific
+    /// error, in every domain, and still check out as plain FIPS signatures.
+    #[test]
+    fn old_signatures_are_refused_with_a_clear_error() {
+        let msg = b"signed by an older pqfile";
+        for r in both_algorithms() {
+            let old = sign_without_context_for_tests(&r.sk_pem, msg);
+            verify_bytes_without_context(&r.vk_pem, msg, &old).unwrap();
+            assert!(matches!(
+                verify_bytes(&r.vk_pem, msg, &old),
+                Err(PqfileError::SignatureFromOlderVersion)
+            ));
+            assert!(matches!(
+                verify_bytes_in(SigDomain::Certificate, &r.vk_pem, msg, &old),
+                Err(PqfileError::SignatureFromOlderVersion)
+            ));
+            // An old signature over different data is just a bad signature.
+            assert!(matches!(
+                verify_bytes(&r.vk_pem, b"other data", &old),
+                Err(PqfileError::SignatureVerificationFailed)
+            ));
+        }
+    }
+
+    /// Signing stays deterministic in every domain (same key, same message).
+    #[test]
+    fn domain_signing_is_deterministic() {
+        for r in both_algorithms() {
+            let a = sign_bytes_in(SigDomain::Certificate, &r.sk_pem, b"m", None).unwrap();
+            let b = sign_bytes_in(SigDomain::Certificate, &r.sk_pem, b"m", None).unwrap();
+            assert_eq!(a, b);
+        }
     }
 }

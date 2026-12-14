@@ -8,35 +8,25 @@
     (plus COOP/COEP, HSTS, etc.) at the nginx edge - see nginx/ and
     docs/NGINX_DEPLOYMENT.md. This meta tag guarantees a baseline policy even when
     the app is self-hosted from dist/ without that server config. 'wasm-unsafe-eval'
-    is required to instantiate the WASM module; 'unsafe-inline' covers the small
-    inline bootstrap scripts below. A meta-tag CSP cannot express frame-ancestors,
-    so clickjacking protection still depends on the edge X-Frame-Options header.
+    is required to instantiate the WASM module. Scripts are 'self' only, with no
+    'unsafe-inline': page bootstrap code lives in bootstrap.js, and the inline
+    scripts trunk generates (the WASM loader, and the auto-reload client under
+    `trunk serve`) are moved into external files by the post_build hook in
+    Trunk.toml (scripts/externalize_inline_scripts.py). Do not add inline
+    script blocks or inline event-handler attributes here: the hook fails the build
+    rather than ship a page this policy would break. style-src keeps
+    'unsafe-inline' for the <style> block below (styles can't run code). A
+    meta-tag CSP cannot express frame-ancestors, so clickjacking protection
+    still depends on the edge X-Frame-Options header.
   -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'" />
   <meta name="description" content="Post-quantum file encryption using ML-KEM-768 + ChaCha20-Poly1305. All encryption runs in your browser - no files are uploaded." />
   <meta name="theme-color" content="#1a1a2e" />
   <title>pqfile - Post-Quantum File Encryption</title>
   <link data-trunk rel="copy-file" href="icon.png" />
   <link data-trunk rel="copy-file" href="sw.js" />
-  <script>
-    (function() {
-      var img = new Image();
-      img.onload = function() {
-        var c = document.createElement('canvas');
-        c.width = 32; c.height = 32;
-        var x = c.getContext('2d');
-        x.fillStyle = '#89b4fa';
-        x.beginPath();
-        x.roundRect(0, 0, 32, 32, 6);
-        x.fill();
-        x.drawImage(img, 2, 2, 28, 28);
-        var l = document.createElement('link');
-        l.rel = 'icon'; l.href = c.toDataURL();
-        document.head.appendChild(l);
-      };
-      img.src = 'icon.png';
-    })();
-  </script>
+  <link data-trunk rel="copy-file" href="bootstrap.js" />
+  <script src="bootstrap.js"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html, body {
@@ -93,17 +83,5 @@
     <p class="loader-label">Loading pqfile…</p>
   </div>
   <canvas id="pqfile_canvas"></canvas>
-  <script>
-    // Called from Rust via wasm_bindgen after the first egui frame is rendered.
-    function hide_loader() {
-      var loader = document.getElementById('loader');
-      if (loader) loader.classList.add('hidden');
-    }
-  </script>
-  <script>
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js');
-    }
-  </script>
 </body>
 </html>

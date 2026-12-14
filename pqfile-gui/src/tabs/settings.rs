@@ -375,6 +375,14 @@ impl PqfileApp {
                 ui.add_space(4.0);
                 ui.radio_value(
                     &mut self.settings.default_algorithm,
+                    KeygenAlgorithm::XWing,
+                    RichText::new("X-Wing (ML-KEM-768 + X25519)")
+                        .size(12.5)
+                        .color(c_subtext(dark)),
+                );
+                ui.add_space(4.0);
+                ui.radio_value(
+                    &mut self.settings.default_algorithm,
                     KeygenAlgorithm::HybridX25519MlKem768,
                     RichText::new("Hybrid X25519+ML-KEM-768")
                         .size(12.5)

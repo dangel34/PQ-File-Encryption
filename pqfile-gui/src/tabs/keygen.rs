@@ -98,6 +98,14 @@ impl PqfileApp {
                 ui.add_space(8.0);
                 ui.radio_value(
                     &mut self.keygen_algorithm,
+                    KeygenAlgorithm::XWing,
+                    RichText::new("X-Wing (ML-KEM-768 + X25519)")
+                        .size(13.0)
+                        .color(c_subtext(dark)),
+                );
+                ui.add_space(8.0);
+                ui.radio_value(
+                    &mut self.keygen_algorithm,
                     KeygenAlgorithm::HybridX25519MlKem768,
                     RichText::new("Hybrid X25519+ML-KEM-768")
                         .size(13.0)
@@ -124,7 +132,8 @@ impl PqfileApp {
                 KeygenAlgorithm::MlKem512 => "Post-quantum encryption key. 800-byte public key, 64-byte seed. NIST FIPS 203.",
                 KeygenAlgorithm::MlKem768 => "Post-quantum encryption key (recommended). 1184-byte public key. NIST FIPS 203.",
                 KeygenAlgorithm::MlKem1024 => "Post-quantum encryption key, highest security level. 1568-byte public key. NIST FIPS 203.",
-                KeygenAlgorithm::HybridX25519MlKem768 => "Hybrid encryption key. X25519 + ML-KEM-768 combined via HKDF-SHA256 for classical + PQ security.",
+                KeygenAlgorithm::XWing => "Hybrid encryption key (recommended hybrid). ML-KEM-768 + X25519 with a combiner that binds both shares, so it stays secure if either holds. Same KEM as age's age1pq1 keys. 32-byte private key.",
+                KeygenAlgorithm::HybridX25519MlKem768 => "Older hybrid encryption key. X25519 + ML-KEM-768 combined via HKDF-SHA256. For new keys prefer X-Wing.",
                 KeygenAlgorithm::MlDsa65 => "Post-quantum signing key. Outputs sign_privkey.pem + sign_pubkey.pem. Use in the Sign tab. NIST FIPS 204.",
                 KeygenAlgorithm::SlhDsa192f => "Hash-based signing key with conservative security assumptions. Slower signing, 35 KB signatures. Best for long-lived signatures. NIST FIPS 205.",
             };
@@ -314,7 +323,7 @@ impl PqfileApp {
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("🔑  Import SSH key…")
+                        RichText::new("🔑  Import SSH / age key…")
                             .size(13.0)
                             .color(c_subtext(dark)),
                     )
@@ -322,9 +331,11 @@ impl PqfileApp {
                     .min_size(Vec2::new(150.0, 32.0)),
                 )
                 .on_hover_text(
-                    "Import an unencrypted OpenSSH ed25519 private key. \
-                     Derives an ML-KEM-768 key pair via HKDF. One-way, not \
-                     interoperable with SSH.",
+                    "Import an age post-quantum identity file \
+                     (AGE-SECRET-KEY-PQ-1…): saved as the same X-Wing key, \
+                     usable in both pqfile and age. Or import an unencrypted \
+                     OpenSSH ed25519 private key: derives a new ML-KEM-768 key \
+                     pair via HKDF (one-way, not interoperable with SSH).",
                 )
                 .clicked()
             {
@@ -363,8 +374,10 @@ impl PqfileApp {
         }
     }
 
-    /// Import an OpenSSH ed25519 private key and derive an ML-KEM-768 key pair from it.
-    /// Opens a file picker, reads the SSH key, runs the derivation, and saves the result.
+    /// Import a key file: an age post-quantum identity (saved as the identical
+    /// X-Wing key) or an OpenSSH ed25519 private key (used to derive a new
+    /// ML-KEM-768 key pair). Opens a file picker, detects which it is, and
+    /// saves the result.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn handle_ssh_import(&mut self, ctx: &egui::Context) {
         let _ = ctx;
@@ -387,27 +400,33 @@ impl PqfileApp {
             None
         };
 
-        // Pick the SSH key file.
+        // Pick the key file.
         let path = rfd::FileDialog::new()
-            .set_title("Select OpenSSH ed25519 private key")
-            .add_filter("PEM / SSH key", &["pem", "key", ""])
+            .set_title("Select an age identity or OpenSSH ed25519 private key")
+            .add_filter("age identity / SSH key", &["txt", "key", "pem", ""])
+            .add_filter("All files", &["*"])
             .pick_file();
         let path = match path {
             Some(p) => p,
             None => return,
         };
-        let ssh_pem = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => zeroize::Zeroizing::new(s),
             Err(e) => {
                 self.keygen_status = OpStatus::Err(format!("Could not read file: {e}"));
                 return;
             }
         };
+        let is_age = pqfile::age::is_age_identity(&source);
+        let pp = passphrase.as_deref().map(String::as_str);
+        let imported = if is_age {
+            pqfile::age::import_identity(&source, pp)
+        } else {
+            pqfile::keygen::import_key_from_ssh(&source, pp)
+                .map(|(pub_pem, priv_pem)| (pub_pem, zeroize::Zeroizing::new(priv_pem)))
+        };
 
-        match pqfile::keygen::import_key_from_ssh(
-            &ssh_pem,
-            passphrase.as_deref().map(String::as_str),
-        ) {
+        match imported {
             Ok((pub_pem, priv_pem)) => {
                 // Apply expiry comment if set.
                 let expiry = self
@@ -417,7 +436,7 @@ impl PqfileApp {
                 let (pub_pem, priv_pem) = if let Some(ref date) = expiry {
                     (
                         format!("# Expires: {date}\n{pub_pem}"),
-                        format!("# Expires: {date}\n{priv_pem}"),
+                        zeroize::Zeroizing::new(format!("# Expires: {date}\n{}", *priv_pem)),
                     )
                 } else {
                     (pub_pem, priv_pem)
@@ -443,12 +462,24 @@ impl PqfileApp {
                     let expiry_note = expiry
                         .map(|d| format!("\nExpires: {d}"))
                         .unwrap_or_default();
-                    self.keygen_status = OpStatus::Ok(format!(
-                        "Imported SSH key -> ML-KEM-768 key pair saved to {}\n\
-                         Fingerprint: {fp}{expiry_note}\n\
-                         Warning: this key is not interoperable with SSH.",
-                        out_dir.display()
-                    ));
+                    self.keygen_status = OpStatus::Ok(if is_age {
+                        let age_recipient =
+                            pqfile::age::pem_to_recipient(&pub_pem).unwrap_or_default();
+                        format!(
+                            "Imported age identity -> X-Wing key pair saved to {}\n\
+                             Fingerprint: {fp}{expiry_note}\n\
+                             age recipient: {age_recipient}\n\
+                             Same key as the age identity, usable in both tools.",
+                            out_dir.display()
+                        )
+                    } else {
+                        format!(
+                            "Imported SSH key -> ML-KEM-768 key pair saved to {}\n\
+                             Fingerprint: {fp}{expiry_note}\n\
+                             Warning: this key is not interoperable with SSH.",
+                            out_dir.display()
+                        )
+                    });
                 }
             }
             Err(e) => {
@@ -518,8 +549,13 @@ impl PqfileApp {
                             for (name, is_private) in [("pubkey.pem", false), ("privkey.pem", true)]
                             {
                                 let p = dir.join(name);
-                                if let Ok(pem_str) = std::fs::read_to_string(&p) {
-                                    let bytes = format!("# Expires: {date}\n{pem_str}");
+                                if let Ok(pem_str) =
+                                    std::fs::read_to_string(&p).map(zeroize::Zeroizing::new)
+                                {
+                                    let bytes = zeroize::Zeroizing::new(format!(
+                                        "# Expires: {date}\n{}",
+                                        *pem_str
+                                    ));
                                     let _ = if is_private {
                                         atomic_write_private(&p, bytes.as_bytes())
                                     } else {
@@ -550,6 +586,7 @@ impl PqfileApp {
             };
             match result {
                 Ok((pub_pem, priv_pem)) => {
+                    let priv_pem = zeroize::Zeroizing::new(priv_pem);
                     let fp = keygen::fingerprint_pem(&pub_pem);
                     let expiry = self
                         .keygen_use_expiry
@@ -558,7 +595,7 @@ impl PqfileApp {
                     let (pub_pem, priv_pem) = if let Some(ref date) = expiry {
                         (
                             format!("# Expires: {date}\n{pub_pem}"),
-                            format!("# Expires: {date}\n{priv_pem}"),
+                            zeroize::Zeroizing::new(format!("# Expires: {date}\n{}", *priv_pem)),
                         )
                     } else {
                         (pub_pem, priv_pem)

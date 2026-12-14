@@ -20,7 +20,10 @@ ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 chacha20poly1305 = "0.11"
 getrandom = { workspace = true }
 zeroize = { version = "1", features = ["derive"] }
-pem = "4"
+pem = "4.0.1"
+# Same version pem 4 uses internally (no new crate in the tree); lets
+# `secret_pem` decode private-key PEM bodies into zeroizing buffers.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 thiserror = "2"
 sha3 = "0.12"
 argon2 = { version = "0.6", features = ["zeroize"] }
@@ -29,10 +32,13 @@ aes-gcm = "0.11"
 # (RUSTSEC-2025-0144) and a signature-malleability regression (GHSA-5x2r-hc65-25f9),
 # both fixed by 0.1.0-rc.4. Do not loosen this floor.
 ml-dsa = { version = "0.1.1", features = ["getrandom", "zeroize"] }
-# RustCrypto has not cut a stable 0.2.0 as of 2026-07-14; re-check on each dependency
-# bump whether a stable release exists yet, since this is the only SLH-DSA backend.
-slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }
+# Stable 0.2.0 released 2026-12-03 (previously pinned to 0.2.0-rc.5). This is the only
+# SLH-DSA backend; the KAT and compat-vector suites pin its output byte-for-byte.
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+# X-Wing KEM (KEM_VARIANT_XWING): RustCrypto, built on the same ml-kem 0.3,
+# x25519-dalek 3 and sha3 0.12 already used above, so it adds only `shake`.
+x-wing = { version = "0.1.1", features = ["getrandom", "zeroize"] }
 hkdf = "0.13"
 sha2 = "0.11"
 rayon = "1"
@@ -46,15 +52,20 @@ subtle = "2"
 # uses blake3 rather than SHA3 since the payload checksum never touches the
 # wire format.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
-# Also used by resume.rs's checkpoint prefix-hash convention (never touches
-# the wire format), so unlike `image` this is not gated behind `stego`.
-blake3 = "1"
-# Classical Reed-Solomon BCH error correction for fec.rs (`fec` feature).
-# Pure Rust, no_std-compatible, no system dependencies - gated behind an
-# opt-in feature anyway since bit-rot protection is a niche need most builds
-# don't want the extra dependency for. See docs/ROADMAP.md,
-# "Forward-error-correction for cold-storage resilience".
-reed-solomon = { version = "0.2", optional = true }
+# Used by stego.rs, audit.rs and fec (shard checksums), so enabled by those features. resume.rs's
+# checkpoint prefix-hash convention is BLAKE3 too, but the library only stores
+# the caller's 32-byte hash; only its tests compute one (dev-dependency below).
+blake3 = { version = "1", optional = true }
+# age file format (`age-files` feature). Renamed so it can't clash with the
+# `pqfile::age` key-conversion module. No default features: those are the
+# classic X25519/scrypt (`legacy`) paths, and pqfile only uses age's
+# post-quantum recipients.
+rage = { package = "age", version = "0.13", optional = true, default-features = false, features = ["armor"] }
+# Erasure coding for the FEC sidecar (`fec` feature): Leopard-RS, O(n log n),
+# SIMD on x86-64/AArch64 with a portable fallback (so it builds for wasm32).
+# Replaced the unmaintained `reed-solomon` 0.2.1 (last release 2018); v1
+# sidecars it wrote are still read by fec/legacy_v1.rs. See docs/ROADMAP.md.
+reed-solomon-simd = { version = "3.1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # getrandom 0.4 needs the wasm_js feature to use globalThis.crypto in a browser/Node.js context.
@@ -79,7 +90,7 @@ memsec = { version = "0.7", default-features = false, features = ["use_os"] }
 # Optional F*-verified ML-KEM backend (`kem-libcrux` feature). Also listed
 # unconditionally below as a dev-dependency so tests/kem_oracle.rs runs on
 # every `cargo test` regardless of feature flags; Cargo unions the two.
-libcrux-ml-kem = { version = "0.0.12", optional = true }
+libcrux-ml-kem = { version = "0.0.13", optional = true }
 # Time-lock encryption (`tlock` feature): IBE over the drand beacon (tlock) and
 # a synchronous (ureq-based, no tokio) drand HTTP client (drand_core). This is
 # the only network-capable dependency in the workspace; both are optional so a
@@ -116,18 +127,27 @@ tlock = ["dep:tlock", "dep:drand_core"]
 # cover image's pixel data. Off by default so a normal build never pays for
 # the image-codec dependency tree. See docs/ROADMAP.md, "Steganographic key
 # backup".
-stego = ["dep:image"]
+stego = ["dep:image", "dep:blake3"]
 # Reed-Solomon forward-error-correction sidecar for cold-storage resilience
 # (`encrypt --fec` / `decrypt --fec` / `check --fec`). Off by default; no
 # wire-format change, no impact on builds that don't opt in. See
 # docs/ROADMAP.md, "Forward-error-correction for cold-storage resilience".
-fec = ["dep:reed-solomon"]
+fec = ["dep:reed-solomon-simd", "dep:blake3"]
 # Encrypted, signed, hash-chained audit log for encrypt/decrypt events
 # (`pqfile audit-verify`). No extra dependency - built entirely from
 # existing sign/encrypt/decrypt/blake3 primitives - but off by default like
 # every other niche, opt-in capability. See docs/ROADMAP.md, "Encrypted
 # audit log".
-audit = []
+audit = ["dep:blake3"]
+# Read and write `.age` files (age v1 format) to and from X-Wing keys, using
+# age's own `age` crate. Off by default: it adds age's dependency tree
+# (HPKE, i18n). Only post-quantum `mlkem768x25519` recipients are supported.
+age-files = ["dep:rage"]
+# `pqfile::age::migrate`: re-encrypt classic (X25519 or passphrase) age files
+# to post-quantum X-Wing recipients. Turns on the age crate's
+# `legacy-decrypt`, so classic decryption is compiled in only with this
+# feature, and only the migrate module uses it.
+age-migrate = ["age-files", "rage/legacy-decrypt"]
 
 [dependencies.tokio]
 version = "1"
@@ -137,6 +157,7 @@ features = ["io-util", "rt", "sync", "macros"]
 optional = true
 
 [dev-dependencies]
+blake3 = "1"
 tempfile = { workspace = true }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros"] }
@@ -148,8 +169,8 @@ proptest = "1"
 # (tests/kem_oracle.rs) runs on every `cargo test`, independent of whether the
 # `kem-libcrux` feature (which also depends on this crate, see [dependencies]
 # above) is enabled.
-libcrux-ml-kem = "0.0.12"
-iai-callgrind = "0.16.1"
+libcrux-ml-kem = "0.0.13"
+gungraun = "0.20.1"
 
 [[bench]]
 name = "crypto"

@@ -21,24 +21,21 @@ ignore = [
     # ttf-parser is unmaintained (RUSTSEC-2026-0192); it is a transitive dependency
     # of eframe/egui and cannot be updated from this repo.
     "RUSTSEC-2026-0192",
-    # proc-macro-error2 is unmaintained (RUSTSEC-2026-0173); pulled in transitively
-    # via two independent paths, both non-wasm32 dev-dependencies only, never
-    # compiled into a shipped binary or the WASM bundle: hax-lib-macros ->
-    # hax-lib -> the libcrux-ml-kem tree (pqfile/tests/kem_oracle.rs), and
-    # iai-callgrind-macros -> iai-callgrind (pqfile/benches/iai.rs). 2.0.1 is
-    # also the actual latest version on crates.io, so there is nothing to
-    # update from this repo either way (matches the advisory's own note that
-    # no safe upgrade exists). cargo may print a "will be rejected by a future
-    # version of Rust" future-incompatibility notice for this crate during a
-    # build that includes dev-dependencies (e.g. the iai-bench CI job) - that
-    # notice is informational only and does not fail the build.
+    # proc-macro-error2 is unmaintained (RUSTSEC-2026-0173). It stays in the
+    # lockfile only through libcrux-intrinsics -> core-models -> hax-lib 0.3.7
+    # -> hax-lib-macros, a dependency declared under `cfg(hax)` (the hax
+    # verification toolchain's own cfg), so no normal build ever compiles it.
+    # The other path, iai-callgrind's macros, went away when the benchmark
+    # moved to gungraun (iai-callgrind's new name), whose macros use the
+    # maintained proc-macro-error3. Drop this once libcrux-intrinsics moves
+    # core-models to hax-lib 0.4+.
     "RUSTSEC-2026-0173",
-    # bincode 1.3.3 is unmaintained (RUSTSEC-2025-0141); pulled in transitively by
-    # iai-callgrind-runner for IPC between the benchmark binary and the runner
-    # process. Non-wasm32 dev-dependency only (pqfile/benches/iai.rs), never
-    # compiled into a shipped binary or the WASM bundle, and never touches
-    # attacker-controlled input. No safe upgrade exists per the advisory.
-    "RUSTSEC-2025-0141",
+    # basic-toml is unmaintained (RUSTSEC-2026-0374; archived upstream, no safe
+    # upgrade). Only in pqfile-mobile's lockfile, via uniffi_bindgen -> askama
+    # -> askama_derive, which parses template config at compile time while
+    # generating the Kotlin/Swift bindings. It is never part of a shipped
+    # library. uniffi 0.33 is the latest; drop this once askama replaces it.
+    "RUSTSEC-2026-0374",
     # zvariant, zbus_names, and zvariant_derive are unmaintained as standalone
     # crates (RUSTSEC-2026-0370/0371/0372); upstream folded them into zbus 6.
     # Pulled in transitively by eframe -> egui-winit -> accesskit_winit ->

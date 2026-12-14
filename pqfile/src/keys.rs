@@ -20,12 +20,13 @@
 use crate::error::PqfileError;
 use crate::format::{
     EK_LEN_1024, EK_LEN_512, EK_LEN_768, HYBRID_EK_LEN_768, HYBRID_SEED_LEN_768, KEM_VARIANT_1024,
-    KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768,
+    KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING, XWING_EK_LEN,
+    XWING_SEED_LEN,
 };
 use crate::keygen::{
     fingerprint, PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768,
-    PRIV_TAG, PRIV_TAG_1024, PRIV_TAG_512, PRIV_TAG_HYBRID_768, PUB_TAG, PUB_TAG_1024, PUB_TAG_512,
-    PUB_TAG_HYBRID_768,
+    PRIV_ENC_TAG_XWING, PRIV_TAG, PRIV_TAG_1024, PRIV_TAG_512, PRIV_TAG_HYBRID_768, PRIV_TAG_XWING,
+    PUB_TAG, PUB_TAG_1024, PUB_TAG_512, PUB_TAG_HYBRID_768, PUB_TAG_XWING,
 };
 
 /// A parsed and validated ML-KEM (or hybrid) public key.
@@ -51,6 +52,7 @@ impl PqfPublicKey {
             t if t == PUB_TAG => (KEM_VARIANT_768, EK_LEN_768),
             t if t == PUB_TAG_1024 => (KEM_VARIANT_1024, EK_LEN_1024),
             t if t == PUB_TAG_HYBRID_768 => (KEM_VARIANT_HYBRID_768, HYBRID_EK_LEN_768),
+            t if t == PUB_TAG_XWING => (KEM_VARIANT_XWING, XWING_EK_LEN),
             tag => {
                 return Err(PqfileError::InvalidPem(format!(
                     "unrecognised public key tag: {tag}"
@@ -115,7 +117,9 @@ impl std::fmt::Debug for PqfPublicKey {
 /// you must supply the passphrase to the relevant decrypt/rekey function.
 #[derive(Clone)]
 pub struct PqfPrivateKey {
-    pem: String,
+    // Zeroizing: for an unencrypted key this PEM is the raw seed in base64,
+    // so it (and every clone) is wiped on drop.
+    pem: zeroize::Zeroizing<String>,
     kem_variant: u16,
     encrypted: bool,
 }
@@ -132,11 +136,14 @@ impl PqfPrivateKey {
     /// the corresponding public key from an encrypted private key, use
     /// [`PqfPrivateKey::to_public_key`] with the passphrase.
     pub fn from_pem(pem_str: &str) -> Result<Self, PqfileError> {
-        use crate::passphrase::{ENCRYPTED_BODY_LEN, ENCRYPTED_HYBRID_BODY_LEN};
+        use crate::passphrase::{
+            ENCRYPTED_BODY_LEN, ENCRYPTED_HYBRID_BODY_LEN, ENCRYPTED_XWING_BODY_LEN,
+        };
 
         const SEED_LEN: usize = 64;
 
-        let parsed = pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+        let parsed = crate::secret_pem::parse(pem_str)
+            .map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
         let (kem_variant, encrypted, expected_len) = match parsed.tag() {
             t if t == PRIV_TAG_512 => (KEM_VARIANT_512, false, SEED_LEN),
             t if t == PRIV_TAG => (KEM_VARIANT_768, false, SEED_LEN),
@@ -148,6 +155,8 @@ impl PqfPrivateKey {
             t if t == PRIV_ENC_TAG_HYBRID_768 => {
                 (KEM_VARIANT_HYBRID_768, true, ENCRYPTED_HYBRID_BODY_LEN)
             }
+            t if t == PRIV_TAG_XWING => (KEM_VARIANT_XWING, false, XWING_SEED_LEN),
+            t if t == PRIV_ENC_TAG_XWING => (KEM_VARIANT_XWING, true, ENCRYPTED_XWING_BODY_LEN),
             tag => {
                 return Err(PqfileError::InvalidPem(format!(
                     "unrecognised private key tag: {tag}"
@@ -158,7 +167,7 @@ impl PqfPrivateKey {
             return Err(bad_len(expected_len, parsed.contents().len()));
         }
         Ok(PqfPrivateKey {
-            pem: pem_str.to_owned(),
+            pem: zeroize::Zeroizing::new(pem_str.to_owned()),
             kem_variant,
             encrypted,
         })
@@ -176,7 +185,7 @@ impl PqfPrivateKey {
 
     /// The PEM string, suitable for passing to `decrypt::decrypt_stream` etc.
     pub fn as_pem(&self) -> &str {
-        &self.pem
+        self.pem.as_str()
     }
 
     /// Friendly algorithm name.
@@ -215,7 +224,9 @@ impl std::fmt::Debug for PqfPrivateKey {
 /// to the relevant sign/signcrypt function.
 #[derive(Clone)]
 pub struct PqfSigningKey {
-    pem: String,
+    // Zeroizing: for an unencrypted key this PEM is the raw seed in base64,
+    // so it (and every clone) is wiped on drop.
+    pem: zeroize::Zeroizing<String>,
     encrypted: bool,
     algorithm: &'static str,
 }
@@ -226,7 +237,8 @@ impl PqfSigningKey {
         use crate::passphrase::{ENCRYPTED_SIGNING_BODY_LEN, ENCRYPTED_SLH_SIGNING_BODY_LEN};
         use crate::sign::{SK_SEED_LEN, SLH_SK_SEED_LEN};
 
-        let parsed = pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+        let parsed = crate::secret_pem::parse(pem_str)
+            .map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
         let (encrypted, algorithm, expected_len) = match parsed.tag() {
             t if t == crate::sign::SK_TAG => (false, "ML-DSA-65", SK_SEED_LEN),
             t if t == crate::sign::SK_ENC_TAG => (true, "ML-DSA-65", ENCRYPTED_SIGNING_BODY_LEN),
@@ -244,7 +256,7 @@ impl PqfSigningKey {
             return Err(bad_len(expected_len, parsed.contents().len()));
         }
         Ok(PqfSigningKey {
-            pem: pem_str.to_owned(),
+            pem: zeroize::Zeroizing::new(pem_str.to_owned()),
             encrypted,
             algorithm,
         })
@@ -262,7 +274,7 @@ impl PqfSigningKey {
 
     /// The PEM string, suitable for passing to `sign::sign_bytes` etc.
     pub fn as_pem(&self) -> &str {
-        &self.pem
+        self.pem.as_str()
     }
 }
 
@@ -344,6 +356,7 @@ pub(crate) fn algorithm_name(kem_variant: u16) -> &'static str {
         KEM_VARIANT_768 => "ML-KEM-768",
         KEM_VARIANT_1024 => "ML-KEM-1024",
         KEM_VARIANT_HYBRID_768 => "X25519+ML-KEM-768",
+        KEM_VARIANT_XWING => "X-Wing",
         _ => "unknown",
     }
 }
@@ -360,7 +373,8 @@ fn derive_public_pem_from_private(
     use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
     use zeroize::Zeroizing;
 
-    let parsed = pem::parse(priv_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let parsed =
+        crate::secret_pem::parse(priv_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
 
     match parsed.tag() {
         t if t == PRIV_TAG_512 || t == PRIV_ENC_TAG_512 => {
@@ -410,6 +424,16 @@ fn derive_public_pem_from_private(
             pub_bytes.extend_from_slice(x25519_pk.as_bytes());
             pub_bytes.extend_from_slice(&ml_ek);
             Ok(pem::encode(&Pem::new(PUB_TAG_HYBRID_768, pub_bytes)))
+        }
+        t if t == PRIV_TAG_XWING || t == PRIV_ENC_TAG_XWING => {
+            let ek_bytes = if t == PRIV_ENC_TAG_XWING {
+                let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
+                let seed = passphrase::decrypt_xwing_seed(parsed.contents(), pp)?;
+                crate::xwing::ek_bytes_from_seed(seed.as_slice())?
+            } else {
+                crate::xwing::ek_bytes_from_seed(parsed.contents())?
+            };
+            Ok(pem::encode(&Pem::new(PUB_TAG_XWING, ek_bytes)))
         }
         tag => Err(PqfileError::InvalidPem(format!(
             "unrecognised private key tag: {tag}"
@@ -646,6 +670,7 @@ mod tests {
             (PUB_TAG, EK_LEN_768),
             (PUB_TAG_1024, EK_LEN_1024),
             (PUB_TAG_HYBRID_768, HYBRID_EK_LEN_768),
+            (PUB_TAG_XWING, XWING_EK_LEN),
         ] {
             assert!(
                 PqfPublicKey::from_pem(&pem_with_body(tag, correct_len - 1)).is_err(),
@@ -664,7 +689,9 @@ mod tests {
 
     #[test]
     fn private_key_rejects_wrong_length_body_for_every_variant() {
-        use crate::passphrase::{ENCRYPTED_BODY_LEN, ENCRYPTED_HYBRID_BODY_LEN};
+        use crate::passphrase::{
+            ENCRYPTED_BODY_LEN, ENCRYPTED_HYBRID_BODY_LEN, ENCRYPTED_XWING_BODY_LEN,
+        };
         const SEED_LEN: usize = 64;
         for (tag, correct_len) in [
             (PRIV_TAG_512, SEED_LEN),
@@ -675,6 +702,8 @@ mod tests {
             (PRIV_ENC_TAG, ENCRYPTED_BODY_LEN),
             (PRIV_ENC_TAG_1024, ENCRYPTED_BODY_LEN),
             (PRIV_ENC_TAG_HYBRID_768, ENCRYPTED_HYBRID_BODY_LEN),
+            (PRIV_TAG_XWING, XWING_SEED_LEN),
+            (PRIV_ENC_TAG_XWING, ENCRYPTED_XWING_BODY_LEN),
         ] {
             assert!(
                 PqfPrivateKey::from_pem(&pem_with_body(tag, correct_len - 1)).is_err(),

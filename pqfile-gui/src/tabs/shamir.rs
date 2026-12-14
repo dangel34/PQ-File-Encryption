@@ -165,7 +165,11 @@ impl PqfileApp {
     }
 
     fn do_shamir_split(&mut self) {
-        let priv_pem = match self.shamir_split_privkey.as_str().map(str::to_owned) {
+        let priv_pem = match self
+            .shamir_split_privkey
+            .as_str()
+            .map(|s| zeroize::Zeroizing::new(s.to_owned()))
+        {
             Some(s) => s,
             None => {
                 self.shamir_split_status = OpStatus::Err("Load a private key first.".to_owned());

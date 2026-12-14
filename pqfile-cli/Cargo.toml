@@ -52,12 +52,20 @@ tlock = ["pqfile/tlock"]
 stego = ["pqfile/stego"]
 # Forward-error-correction sidecar for cold-storage resilience (`--fec` on
 # encrypt/decrypt/check). Off by default: pulls in pqfile's `fec` feature
-# (the reed-solomon crate) purely for this one opt-in feature.
+# (reed-solomon-simd and blake3) purely for this one opt-in feature.
 fec = ["pqfile/fec"]
 # Encrypted, signed, hash-chained audit log for encrypt/decrypt events
 # (`--audit-log` on encrypt/decrypt, `audit-verify` subcommand). Off by
 # default: mirrors pqfile's own `audit` feature.
 audit = ["pqfile/audit"]
+# Read and write `.age` files with X-Wing keys (`age encrypt`, `age decrypt`).
+# Off by default: pulls in pqfile's `age-files` feature (age's own `age`
+# crate and its HPKE/i18n dependency tree).
+age-files = ["pqfile/age-files"]
+# `migrate`: re-encrypt classic (X25519 or passphrase) age files to
+# post-quantum X-Wing recipients. Adds the age crate's classic decryption code,
+# used only by this command.
+age-migrate = ["age-files", "pqfile/age-migrate"]
 # `check-update`: queries the GitHub Releases API and compares the tag against
 # this binary's version. Off by default; never runs automatically even when
 # compiled in - only in response to the explicit subcommand. Enabled for the

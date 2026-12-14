@@ -91,10 +91,9 @@ fn fec_repairs_bounded_corruption_on_decrypt() {
         .unwrap();
     assert!(status.success(), "encrypt --fec failed");
 
-    // Corrupt a handful of bytes inside the ciphertext (within the
-    // correctable bound of 4 bytes per 128-byte block) - simulating bit rot,
-    // not tampering: scattered across different blocks so each stays
-    // individually correctable.
+    // Corrupt a handful of scattered bytes inside the ciphertext (well
+    // within the bound of 64 damaged 256-byte shards per stripe) -
+    // simulating bit rot, not tampering.
     {
         let mut f = std::fs::OpenOptions::new()
             .read(true)

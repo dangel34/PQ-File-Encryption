@@ -103,7 +103,7 @@ pub(crate) fn run_sign(
     output: Option<PathBuf>,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let sk_pem = std::fs::read_to_string(&key)?;
+    let sk_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&sk_pem, "Enter passphrase for signing key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let sig_path = output.unwrap_or_else(|| sign::default_sig_path(&input));
@@ -168,7 +168,7 @@ pub(crate) fn run_signcrypt(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let sk_pem = std::fs::read_to_string(&key)?;
+    let sk_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&sk_pem, "Enter passphrase for signing key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let pem = std::fs::read_to_string(&recipient)?;
@@ -222,7 +222,7 @@ pub(crate) fn run_signdecrypt(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let privkey_pem = std::fs::read_to_string(&key)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let pem = std::fs::read_to_string(&verifying_key)?;

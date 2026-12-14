@@ -60,11 +60,23 @@ server {
         include snippets/wasm-headers.conf;
     }
 
+    # Page bootstrap script - a fixed name, not content-hashed, so it must not
+    # fall through to the immutable rule below (which would pin a stale copy for
+    # a year after a deploy changes it).
+    location = /bootstrap.js {
+        expires -1;
+        add_header Cache-Control "no-cache, must-revalidate";
+        include snippets/security-headers-pqfile.conf;
+        include snippets/wasm-headers.conf;
+    }
+
     location / {
         try_files $uri $uri/ =404;
     }
 
-    # Trunk content-hashes all WASM and JS output - cache permanently.
+    # Trunk content-hashes all WASM and JS output (including the inline-<hash>.js
+    # files the post_build hook writes) - cache permanently. Fixed-name scripts
+    # (sw.js, bootstrap.js) have their own exact-match locations above.
     location ~* \.(wasm|js)$ {
         expires 1y;
         add_header Cache-Control "public, max-age=31536000, immutable";

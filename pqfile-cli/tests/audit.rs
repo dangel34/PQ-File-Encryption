@@ -388,3 +388,63 @@ fn encrypt_rejects_partial_audit_configuration() {
         "partially configured --audit-log should be rejected"
     );
 }
+
+/// `decrypt --resume` used to return before the audit hook, so a resumed
+/// decrypt left no record.
+#[test]
+fn decrypt_resume_writes_audit_record() {
+    let keys = setup_keys();
+    let dir = keys.dir.path();
+
+    let input = dir.join("secret.txt");
+    fs::write(&input, b"resumed and audited").unwrap();
+    let status = std::process::Command::new(bin())
+        .args([
+            "encrypt",
+            "-r",
+            keys.pubkey.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "encrypt failed");
+
+    let audit_log = dir.join("audit.log");
+    let recovered = dir.join("recovered.txt");
+    let status = std::process::Command::new(bin())
+        .args([
+            "decrypt",
+            "-k",
+            keys.privkey.to_str().unwrap(),
+            "-o",
+            recovered.to_str().unwrap(),
+            "--resume",
+            "--audit-log",
+            audit_log.to_str().unwrap(),
+            "--audit-key",
+            keys.sign_privkey.to_str().unwrap(),
+            "--audit-recipient",
+            keys.pubkey.to_str().unwrap(),
+            dir.join("secret.txt.pqf").to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "decrypt --resume failed");
+    assert_eq!(fs::read(&recovered).unwrap(), b"resumed and audited");
+
+    let output = std::process::Command::new(bin())
+        .args([
+            "audit-verify",
+            "--auditor-key",
+            keys.privkey.to_str().unwrap(),
+            "--operator-key",
+            keys.sign_pubkey.to_str().unwrap(),
+            audit_log.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "audit-verify should succeed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1 record"), "got: {stdout}");
+    assert!(stdout.contains("decrypt"), "got: {stdout}");
+}

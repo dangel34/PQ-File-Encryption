@@ -18,6 +18,7 @@ fn kem_variant_name(variant: u16) -> &'static str {
         768 => "ML-KEM-768",
         1024 => "ML-KEM-1024",
         0x0301 => "Hybrid X25519+ML-KEM-768",
+        0x0302 => "X-Wing (ML-KEM-768 + X25519)",
         _ => "unknown",
     }
 }

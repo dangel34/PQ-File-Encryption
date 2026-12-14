@@ -46,7 +46,7 @@ pub(crate) fn run_rekey(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let privkey_pem = std::fs::read_to_string(&key)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let pubkey_pem = std::fs::read_to_string(&recipient)?;
@@ -88,7 +88,7 @@ pub(crate) fn run_rotate(
         ))));
     }
 
-    let privkey_pem = std::fs::read_to_string(&old_key)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&old_key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for old private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let pubkey_pem = std::fs::read_to_string(&new_recipient)?;
@@ -185,8 +185,9 @@ fn rotate_one_file(
 /// Recursively collects every regular file under `dir` (skipping symlinks,
 /// which `read_dir`'s file type reports as neither a file nor a directory -
 /// matching `encrypt --recursive`'s own `collect_files`), sorted for
-/// determinism. The caller splits the result into `.pqf` and non-`.pqf`.
-fn collect_all_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), PqfileError> {
+/// determinism. `rotate` splits the result into `.pqf` and non-`.pqf`;
+/// `migrate` sniffs each file for age.
+pub(crate) fn collect_all_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), PqfileError> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(|e| e.path());
     for entry in entries {
@@ -209,7 +210,7 @@ pub(crate) fn run_add_recipient(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let privkey_pem = std::fs::read_to_string(&key)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let pubkey_pem = std::fs::read_to_string(&recipient)?;

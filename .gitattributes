@@ -1,0 +1,5 @@
+# Test fixtures whose exact bytes matter: never convert line endings.
+pqfile/tests/data/age_migrate/** -text
+# Package manifests get copied to Linux/macOS repositories (AUR, Homebrew tap)
+# as-is, so keep them LF even in a Windows checkout with core.autocrlf.
+packaging/** text eol=lf

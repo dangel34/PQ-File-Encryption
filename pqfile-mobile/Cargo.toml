@@ -18,6 +18,8 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 pqfile = { path = "../pqfile" }
+# Already in the tree via pqfile; used to wipe secret arguments.
+zeroize = "1"
 uniffi = { version = "0.33", features = ["cli"] }
 thiserror = "2"
 

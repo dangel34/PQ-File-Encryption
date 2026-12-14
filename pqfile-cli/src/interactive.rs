@@ -187,18 +187,25 @@ fn interactive_keygen() -> Result<(), PqfileError> {
     )?);
     std::fs::create_dir_all(&out)?;
 
-    let level: u16 = prompt_line_default("ML-KEM security level (512, 768, or 1024)", "768")?
-        .parse()
-        .map_err(|_| {
-            PqfileError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "level must be 512, 768, or 1024",
-            ))
-        })?;
-    let hybrid = prompt_yes_no(
-        "Use hybrid X25519+ML-KEM-768 (classical + post-quantum)?",
+    let xwing = prompt_yes_no(
+        "Add a classical X25519 layer (X-Wing: ML-KEM-768 + X25519)?",
         false,
     )?;
+    let level: u16 = if xwing {
+        pqfile::format::KEM_VARIANT_XWING
+    } else {
+        prompt_line_default("ML-KEM security level (512, 768, or 1024)", "768")?
+            .parse()
+            .map_err(|_| {
+                PqfileError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "level must be 512, 768, or 1024",
+                ))
+            })?
+    };
+    // The older X25519+ML-KEM-768 hybrid stays available as `keygen
+    // --hybrid`; interactive mode offers X-Wing, its successor.
+    let hybrid = false;
     let passphrase = prompt_yes_no("Protect the private key with a passphrase?", true)?;
 
     let force = if out.join("pubkey.pem").exists() || out.join("privkey.pem").exists() {

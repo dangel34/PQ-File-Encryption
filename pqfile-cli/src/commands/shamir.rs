@@ -18,7 +18,7 @@ pub(crate) fn run_split_key(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let privkey_pem = std::fs::read_to_string(&key)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let result = shamir::split_key(&privkey_pem, threshold, shares, pp_str)?;
@@ -62,9 +62,9 @@ pub(crate) fn run_reconstruct_key(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let share_pems: Vec<String> = shares
+    let share_pems: Vec<zeroize::Zeroizing<String>> = shares
         .iter()
-        .map(std::fs::read_to_string)
+        .map(crate::io_util::read_secret_pem)
         .collect::<Result<_, _>>()?;
     let refs: Vec<&str> = share_pems.iter().map(|s| s.as_str()).collect();
     let (priv_pem, pub_pem) = shamir::reconstruct_key(&refs)?;

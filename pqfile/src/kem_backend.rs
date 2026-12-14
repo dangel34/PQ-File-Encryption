@@ -29,9 +29,20 @@ pub(crate) trait KemBackend {
     /// site maps this to its existing `PqfileError` variant.
     fn encapsulate(size: KemSize, ek_bytes: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), ()>;
 
-    /// Decapsulates. Infallible given an already length-checked ciphertext (matches
-    /// today's behavior: decapsulation never fails once the ciphertext parses).
-    fn decapsulate(size: KemSize, seed: &[u8; 64], ct_bytes: &[u8]) -> Zeroizing<[u8; 32]>;
+    /// A private key expanded from its 64-byte seed, ready to decapsulate.
+    /// Expansion is a full ML-KEM key generation (about 40% of the cost of a
+    /// decapsulation), so a caller that decapsulates several ciphertexts with
+    /// one key (the multi-recipient slot search) expands it once. Both
+    /// backends wipe it on drop.
+    type Prepared;
+
+    /// Expands `seed` into a [`Self::Prepared`] key of the given size.
+    fn prepare(size: KemSize, seed: &[u8; 64]) -> Self::Prepared;
+
+    /// Decapsulates with an expanded key. Infallible given an already
+    /// length-checked ciphertext (decapsulation never fails once the
+    /// ciphertext parses; a wrong key yields the implicit-rejection secret).
+    fn decapsulate_prepared(dk: &Self::Prepared, ct_bytes: &[u8]) -> Zeroizing<[u8; 32]>;
 }
 
 #[cfg(not(feature = "kem-libcrux"))]
@@ -93,7 +104,53 @@ pub(crate) mod ml_backend {
 
     pub(crate) struct MlKemBackend;
 
+    /// An expanded `ml-kem` decapsulation key. With the `zeroize` feature
+    /// (always on for pqfile) `DecapsulationKey` wipes itself on drop. Boxed
+    /// so the key is not copied around by moves once built.
+    pub(crate) enum MlKemPrepared {
+        Kem512(Box<DecapsulationKey512>),
+        Kem768(Box<DecapsulationKey768>),
+        Kem1024(Box<DecapsulationKey1024>),
+    }
+
     impl KemBackend for MlKemBackend {
+        type Prepared = MlKemPrepared;
+
+        fn prepare(size: KemSize, seed: &[u8; 64]) -> MlKemPrepared {
+            let seed = seed_of(seed);
+            match size {
+                KemSize::Kem512 => {
+                    MlKemPrepared::Kem512(Box::new(DecapsulationKey512::from_seed(seed)))
+                }
+                KemSize::Kem768 => {
+                    MlKemPrepared::Kem768(Box::new(DecapsulationKey768::from_seed(seed)))
+                }
+                KemSize::Kem1024 => {
+                    MlKemPrepared::Kem1024(Box::new(DecapsulationKey1024::from_seed(seed)))
+                }
+            }
+        }
+
+        fn decapsulate_prepared(dk: &MlKemPrepared, ct_bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+            match dk {
+                MlKemPrepared::Kem512(dk) => {
+                    let ct = Ciphertext::<MlKem512>::try_from(ct_bytes)
+                        .expect("caller pre-validates ciphertext length");
+                    shared_key_bytes(dk.decapsulate(&ct).as_slice())
+                }
+                MlKemPrepared::Kem768(dk) => {
+                    let ct = Ciphertext::<MlKem768>::try_from(ct_bytes)
+                        .expect("caller pre-validates ciphertext length");
+                    shared_key_bytes(dk.decapsulate(&ct).as_slice())
+                }
+                MlKemPrepared::Kem1024(dk) => {
+                    let ct = Ciphertext::<MlKem1024>::try_from(ct_bytes)
+                        .expect("caller pre-validates ciphertext length");
+                    shared_key_bytes(dk.decapsulate(&ct).as_slice())
+                }
+            }
+        }
+
         fn ek_from_seed(size: KemSize, seed: &[u8; 64]) -> Vec<u8> {
             let seed = seed_of(seed);
             match size {
@@ -140,30 +197,6 @@ pub(crate) mod ml_backend {
                 }
             }
         }
-
-        fn decapsulate(size: KemSize, seed: &[u8; 64], ct_bytes: &[u8]) -> Zeroizing<[u8; 32]> {
-            let seed = seed_of(seed);
-            match size {
-                KemSize::Kem512 => {
-                    let dk = DecapsulationKey512::from_seed(seed);
-                    let ct = Ciphertext::<MlKem512>::try_from(ct_bytes)
-                        .expect("caller pre-validates ciphertext length");
-                    shared_key_bytes(dk.decapsulate(&ct).as_slice())
-                }
-                KemSize::Kem768 => {
-                    let dk = DecapsulationKey768::from_seed(seed);
-                    let ct = Ciphertext::<MlKem768>::try_from(ct_bytes)
-                        .expect("caller pre-validates ciphertext length");
-                    shared_key_bytes(dk.decapsulate(&ct).as_slice())
-                }
-                KemSize::Kem1024 => {
-                    let dk = DecapsulationKey1024::from_seed(seed);
-                    let ct = Ciphertext::<MlKem1024>::try_from(ct_bytes)
-                        .expect("caller pre-validates ciphertext length");
-                    shared_key_bytes(dk.decapsulate(&ct).as_slice())
-                }
-            }
-        }
     }
 }
 
@@ -188,7 +221,74 @@ pub(crate) mod libcrux_backend {
 
     pub(crate) struct LibcruxBackend;
 
+    /// An expanded libcrux private key. libcrux has no zeroize support, so
+    /// this wipes the key bytes itself on drop (through the public
+    /// `IndexMut<Range<usize>>` impl, with `zeroize`'s volatile writes).
+    pub(crate) enum LibcruxPrepared {
+        Kem512(Box<mlkem512::MlKem512PrivateKey>),
+        Kem768(Box<mlkem768::MlKem768PrivateKey>),
+        Kem1024(Box<mlkem1024::MlKem1024PrivateKey>),
+    }
+
+    impl Drop for LibcruxPrepared {
+        fn drop(&mut self) {
+            use zeroize::Zeroize;
+            match self {
+                LibcruxPrepared::Kem512(sk) => {
+                    let n = sk.as_slice().len();
+                    sk[0..n].zeroize();
+                }
+                LibcruxPrepared::Kem768(sk) => {
+                    let n = sk.as_slice().len();
+                    sk[0..n].zeroize();
+                }
+                LibcruxPrepared::Kem1024(sk) => {
+                    let n = sk.as_slice().len();
+                    sk[0..n].zeroize();
+                }
+            }
+        }
+    }
+
     impl KemBackend for LibcruxBackend {
+        type Prepared = LibcruxPrepared;
+
+        fn prepare(size: KemSize, seed: &[u8; 64]) -> LibcruxPrepared {
+            // The public half of each key pair is dropped; only the private
+            // key is kept (and wiped on drop).
+            match size {
+                KemSize::Kem512 => LibcruxPrepared::Kem512(Box::new(
+                    mlkem512::generate_key_pair(*seed).into_parts().0,
+                )),
+                KemSize::Kem768 => LibcruxPrepared::Kem768(Box::new(
+                    mlkem768::generate_key_pair(*seed).into_parts().0,
+                )),
+                KemSize::Kem1024 => LibcruxPrepared::Kem1024(Box::new(
+                    mlkem1024::generate_key_pair(*seed).into_parts().0,
+                )),
+            }
+        }
+
+        fn decapsulate_prepared(dk: &LibcruxPrepared, ct_bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+            match dk {
+                LibcruxPrepared::Kem512(sk) => {
+                    let ct = mlkem512::MlKem512Ciphertext::try_from(ct_bytes)
+                        .expect("caller pre-validates ciphertext length");
+                    shared_key_bytes(&mlkem512::decapsulate(sk, &ct))
+                }
+                LibcruxPrepared::Kem768(sk) => {
+                    let ct = mlkem768::MlKem768Ciphertext::try_from(ct_bytes)
+                        .expect("caller pre-validates ciphertext length");
+                    shared_key_bytes(&mlkem768::decapsulate(sk, &ct))
+                }
+                LibcruxPrepared::Kem1024(sk) => {
+                    let ct = mlkem1024::MlKem1024Ciphertext::try_from(ct_bytes)
+                        .expect("caller pre-validates ciphertext length");
+                    shared_key_bytes(&mlkem1024::decapsulate(sk, &ct))
+                }
+            }
+        }
+
         fn ek_from_seed(size: KemSize, seed: &[u8; 64]) -> Vec<u8> {
             match size {
                 KemSize::Kem512 => mlkem512::generate_key_pair(*seed).pk().to_vec(),
@@ -218,29 +318,6 @@ pub(crate) mod libcrux_backend {
                     let pk = mlkem1024::MlKem1024PublicKey::try_from(ek_bytes).map_err(|_| ())?;
                     let (ct, ss) = mlkem1024::encapsulate(&pk, m);
                     Ok((ct.as_slice().to_vec(), shared_key_bytes(&ss)))
-                }
-            }
-        }
-
-        fn decapsulate(size: KemSize, seed: &[u8; 64], ct_bytes: &[u8]) -> Zeroizing<[u8; 32]> {
-            match size {
-                KemSize::Kem512 => {
-                    let kp = mlkem512::generate_key_pair(*seed);
-                    let ct = mlkem512::MlKem512Ciphertext::try_from(ct_bytes)
-                        .expect("caller pre-validates ciphertext length");
-                    shared_key_bytes(&mlkem512::decapsulate(kp.private_key(), &ct))
-                }
-                KemSize::Kem768 => {
-                    let kp = mlkem768::generate_key_pair(*seed);
-                    let ct = mlkem768::MlKem768Ciphertext::try_from(ct_bytes)
-                        .expect("caller pre-validates ciphertext length");
-                    shared_key_bytes(&mlkem768::decapsulate(kp.private_key(), &ct))
-                }
-                KemSize::Kem1024 => {
-                    let kp = mlkem1024::generate_key_pair(*seed);
-                    let ct = mlkem1024::MlKem1024Ciphertext::try_from(ct_bytes)
-                        .expect("caller pre-validates ciphertext length");
-                    shared_key_bytes(&mlkem1024::decapsulate(kp.private_key(), &ct))
                 }
             }
         }
@@ -330,7 +407,10 @@ mod nist_kat {
         for (seed_hex, ct_hex, k_hex) in cases {
             let seed: [u8; 64] = from_hex(seed_hex).try_into().unwrap();
             let ct = from_hex(ct_hex);
-            let ss = ActiveKemBackend::decapsulate(KemSize::Kem512, &seed, &ct);
+            let ss = ActiveKemBackend::decapsulate_prepared(
+                &ActiveKemBackend::prepare(KemSize::Kem512, &seed),
+                &ct,
+            );
             assert_eq!(
                 ss.as_slice(),
                 from_hex(k_hex).as_slice(),
@@ -363,7 +443,10 @@ mod nist_kat {
         for (seed_hex, ct_hex, k_hex) in cases {
             let seed: [u8; 64] = from_hex(seed_hex).try_into().unwrap();
             let ct = from_hex(ct_hex);
-            let ss = ActiveKemBackend::decapsulate(KemSize::Kem768, &seed, &ct);
+            let ss = ActiveKemBackend::decapsulate_prepared(
+                &ActiveKemBackend::prepare(KemSize::Kem768, &seed),
+                &ct,
+            );
             assert_eq!(
                 ss.as_slice(),
                 from_hex(k_hex).as_slice(),
@@ -396,7 +479,10 @@ mod nist_kat {
         for (seed_hex, ct_hex, k_hex) in cases {
             let seed: [u8; 64] = from_hex(seed_hex).try_into().unwrap();
             let ct = from_hex(ct_hex);
-            let ss = ActiveKemBackend::decapsulate(KemSize::Kem1024, &seed, &ct);
+            let ss = ActiveKemBackend::decapsulate_prepared(
+                &ActiveKemBackend::prepare(KemSize::Kem1024, &seed),
+                &ct,
+            );
             assert_eq!(
                 ss.as_slice(),
                 from_hex(k_hex).as_slice(),

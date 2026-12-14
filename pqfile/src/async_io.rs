@@ -451,9 +451,9 @@ impl<W: AsyncWrite + Unpin> AsyncPqfWriter<W> {
 
 impl<W: AsyncWrite + Unpin> Drop for AsyncPqfWriter<W> {
     fn drop(&mut self) {
-        // Unlike the sync `PqfWriter`, there is no best-effort seal we can perform
-        // here: writing the ciphertext requires polling the async sink, which Drop
-        // cannot do. In debug builds, panic loudly so callers notice they forgot
+        // Like the sync `PqfWriter`, Drop never seals: a seal here would turn an
+        // interrupted encryption into a valid file holding only part of the
+        // plaintext (and polling the async sink isn't possible from Drop anyway). In debug builds, panic loudly so callers notice they forgot
         // finish()/shutdown() instead of silently losing the buffered plaintext.
         #[allow(unused)]
         let unfinished = !matches!(self.state, AsyncWriterState::Done);

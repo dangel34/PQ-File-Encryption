@@ -222,7 +222,7 @@ pub(crate) fn run_issue_cert(
     }
     ensure_overwrite_allowed(&output, false, force)?;
 
-    let ca_sk_pem = std::fs::read_to_string(&ca_key)?;
+    let ca_sk_pem = crate::io_util::read_secret_pem(&ca_key)?;
     let pp = maybe_prompt_passphrase(&ca_sk_pem, "Enter passphrase for CA signing key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
 
@@ -355,7 +355,7 @@ pub(crate) fn run_revoke_cert(
 ) -> Result<(), PqfileError> {
     ensure_overwrite_allowed(&output, false, force)?;
 
-    let ca_sk_pem = std::fs::read_to_string(&ca_key)?;
+    let ca_sk_pem = crate::io_util::read_secret_pem(&ca_key)?;
     let pp = maybe_prompt_passphrase(&ca_sk_pem, "Enter passphrase for CA signing key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let cert_pem = std::fs::read_to_string(&cert)?;

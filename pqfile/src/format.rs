@@ -94,6 +94,11 @@ pub const KEM_VARIANT_768: u16 = 768;
 pub const KEM_VARIANT_1024: u16 = 1024;
 /// Hybrid X25519+ML-KEM-768 variant identifier (0x0301).
 pub const KEM_VARIANT_HYBRID_768: u16 = 0x0301;
+/// X-Wing (draft-connolly-cfrg-xwing-kem: ML-KEM-768 + X25519 with a
+/// SHA3-256 combiner over both shared secrets, the X25519 ciphertext and
+/// the X25519 public key) variant identifier (0x0302). The same KEM as
+/// age's `age1pq1` recipients and HPKE's MLKEM768-X25519.
+pub const KEM_VARIANT_XWING: u16 = 0x0302;
 
 /// ML-KEM-512 ciphertext length in bytes.
 pub const KEM_CT_LEN_512: usize = 768;
@@ -121,6 +126,14 @@ pub const HYBRID_CT_LEN_768: usize = X25519_PUBKEY_LEN + KEM_CT_LEN_768;
 pub const HYBRID_EK_LEN_768: usize = X25519_PUBKEY_LEN + EK_LEN_768;
 /// Combined hybrid private key stored in PEM: X25519 scalar (32) + ML-KEM-768 seed (64).
 pub const HYBRID_SEED_LEN_768: usize = X25519_SCALAR_LEN + 64;
+
+/// X-Wing ciphertext: ML-KEM-768 CT (1088) || X25519 ephemeral pubkey (32).
+pub const XWING_CT_LEN: usize = x_wing::CIPHERTEXT_SIZE;
+/// X-Wing public key: ML-KEM-768 EK (1184) || X25519 pubkey (32).
+pub const XWING_EK_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
+/// X-Wing private key: a single 32-byte seed both component keys are
+/// derived from (SHAKE256), so it cannot be converted to or from a hybrid key.
+pub const XWING_SEED_LEN: usize = x_wing::DECAPSULATION_KEY_SIZE;
 
 /// AES-256-GCM wrapped session key size: 32-byte key + 16-byte tag.
 pub const WRAPPED_KEY_LEN: usize = 48;
@@ -757,6 +770,7 @@ pub(crate) fn ct_len_for_variant(kem_variant: u16) -> Result<usize, PqfileError>
         KEM_VARIANT_768 => Ok(KEM_CT_LEN_768),
         KEM_VARIANT_1024 => Ok(KEM_CT_LEN_1024),
         KEM_VARIANT_HYBRID_768 => Ok(HYBRID_CT_LEN_768),
+        KEM_VARIANT_XWING => Ok(XWING_CT_LEN),
         v => Err(PqfileError::UnsupportedKem(v)),
     }
 }
@@ -981,6 +995,31 @@ pub(crate) fn fill_chunk<R: Read + ?Sized>(
     Ok(total)
 }
 
+/// Up-front capacity for a chunk buffer whose size came from an untrusted
+/// header. Covers every chunk size pqfile itself picks (at most 256 KiB),
+/// so normal files never reallocate.
+const CHUNK_PREALLOC_LIMIT: usize = 1024 * 1024;
+
+/// Like [`fill_chunk`], for a decrypt path where `max` comes from a file
+/// header that is not authenticated until the first chunk's tag checks.
+///
+/// The header may claim any chunk size up to [`MAX_CHUNK_SIZE`] (256 MiB).
+/// Pre-sizing a buffer to that would let a tiny crafted file make the reader
+/// allocate 256 MiB per buffer, or much more across the pipelined decryptor's
+/// batch. Here the buffer grows only as far as the data actually present, so
+/// memory is bounded by the input's real size. Returns the bytes read;
+/// `buf.len()` equals it afterwards.
+pub(crate) fn fill_chunk_vec<R: Read + ?Sized>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> Result<usize, PqfileError> {
+    buf.clear();
+    buf.reserve(max.min(CHUNK_PREALLOC_LIMIT));
+    Read::take(&mut *reader, max as u64).read_to_end(buf)?;
+    Ok(buf.len())
+}
+
 /// Derives the 32-byte hybrid session key via HKDF-SHA256(IKM = x25519_ss || ml_ss).
 /// HKDF expand with a 32-byte output cannot fail, so the error arm is unreachable.
 pub(crate) fn hybrid_hkdf(
@@ -1004,6 +1043,31 @@ pub(crate) fn hybrid_hkdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_chunk_vec_allocation_follows_data_not_header() {
+        // A header claiming the maximum chunk size must not make a 10-byte
+        // stream allocate 256 MiB.
+        let mut src: &[u8] = &[7u8; 10];
+        let mut buf = Vec::new();
+        let n = fill_chunk_vec(&mut src, &mut buf, MAX_CHUNK_SIZE as usize + 16).unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(buf, [7u8; 10]);
+        assert!(buf.capacity() <= 2 * CHUNK_PREALLOC_LIMIT);
+    }
+
+    #[test]
+    fn fill_chunk_vec_stops_at_max_and_reuses_buffer() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        let mut src: &[u8] = &data;
+        let mut buf = Vec::new();
+        assert_eq!(fill_chunk_vec(&mut src, &mut buf, 600).unwrap(), 600);
+        assert_eq!(buf[..], data[..600]);
+        assert_eq!(fill_chunk_vec(&mut src, &mut buf, 600).unwrap(), 400);
+        assert_eq!(buf[..], data[600..]);
+        assert_eq!(fill_chunk_vec(&mut src, &mut buf, 600).unwrap(), 0);
+        assert!(buf.is_empty());
+    }
 
     #[test]
     fn adaptive_chunk_size_small_file() {

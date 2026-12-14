@@ -113,6 +113,7 @@ mod tests {
     use super::*;
     use crate::format::{
         KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768,
+        KEM_VARIANT_XWING,
     };
     use crate::keygen::keygen_bytes_hybrid_768;
     use crate::sign::{sign_keygen_bytes, sign_keygen_bytes_with_algorithm, SigAlgorithm};
@@ -153,6 +154,7 @@ mod tests {
         assert!(check("ML-KEM-768").is_none());
         assert!(check("ML-KEM-1024").is_none());
         assert!(check("X25519+ML-KEM-768").is_none());
+        assert!(check("X-Wing").is_none());
         assert!(check("ML-DSA-65").is_none());
         assert!(check("SLH-DSA-SHAKE-192f").is_none());
     }
@@ -174,6 +176,10 @@ mod tests {
         assert_eq!(
             kem_variant_algorithm_name(KEM_VARIANT_HYBRID_768),
             Some("X25519+ML-KEM-768")
+        );
+        assert_eq!(
+            kem_variant_algorithm_name(KEM_VARIANT_XWING),
+            Some("X-Wing")
         );
         assert_eq!(kem_variant_algorithm_name(0xFFFF), None);
     }

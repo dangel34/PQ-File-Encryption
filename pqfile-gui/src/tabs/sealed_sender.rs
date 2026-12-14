@@ -461,7 +461,11 @@ impl PqfileApp {
     }
 
     fn do_unseal(&mut self) {
-        let priv_pem = match self.unseal_privkey.as_str().map(str::to_owned) {
+        let priv_pem = match self
+            .unseal_privkey
+            .as_str()
+            .map(|s| zeroize::Zeroizing::new(s.to_owned()))
+        {
             Some(s) => s,
             None => {
                 self.unseal_status =

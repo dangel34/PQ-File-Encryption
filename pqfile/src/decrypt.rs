@@ -12,19 +12,19 @@ use zeroize::Zeroizing;
 
 use crate::error::PqfileError;
 use crate::format::{
-    chunk_nonce, commitment_for_stream, commitment_for_v10, ct_len_for_variant, fill_chunk,
+    chunk_nonce, commitment_for_stream, commitment_for_v10, ct_len_for_variant, fill_chunk_vec,
     hybrid_hkdf, make_chunk_aad, version_layout, PqfHeader, PqfHeaderV4, PqfHeaderV7, PqfHeaderV8,
     RecipientEntryV8, BASE_NONCE_LEN, CHUNK_SIZE, COMPRESSION_NONE, COMPRESSION_ZSTD,
     HYBRID_CT_LEN_768, HYBRID_SEED_LEN_768, KEM_CT_LEN_1024, KEM_CT_LEN_512, KEM_CT_LEN_768,
-    KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, NONCE_LEN, VERSION,
-    VERSION_AUTH_BIT, VERSION_V10, VERSION_V3, VERSION_V4, VERSION_V5, VERSION_V6, VERSION_V7,
-    VERSION_V8, VERSION_V9, WRAPPED_KEY_LEN,
+    KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING,
+    NONCE_LEN, VERSION, VERSION_AUTH_BIT, VERSION_V10, VERSION_V3, VERSION_V4, VERSION_V5,
+    VERSION_V6, VERSION_V7, VERSION_V8, VERSION_V9, WRAPPED_KEY_LEN,
 };
 use crate::hardware;
 use crate::kem_backend::{ActiveKemBackend, KemBackend, KemSize};
 use crate::keygen::{
-    PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768, PRIV_TAG,
-    PRIV_TAG_1024, PRIV_TAG_512, PRIV_TAG_HYBRID_768,
+    PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768, PRIV_ENC_TAG_XWING,
+    PRIV_TAG, PRIV_TAG_1024, PRIV_TAG_512, PRIV_TAG_HYBRID_768, PRIV_TAG_XWING,
 };
 use crate::passphrase;
 use crate::secret::LockedSecret;
@@ -37,6 +37,7 @@ enum DkVariant {
         x25519_sk: X25519StaticSecret,
         ml_seed: LockedSecret<64>,
     },
+    XWing(Box<crate::xwing::DecapsulationKey>),
 }
 
 impl DkVariant {
@@ -46,7 +47,31 @@ impl DkVariant {
             DkVariant::Kem768(_) => KEM_VARIANT_768,
             DkVariant::Kem1024(_) => KEM_VARIANT_1024,
             DkVariant::HybridKem768 { .. } => KEM_VARIANT_HYBRID_768,
+            DkVariant::XWing(_) => KEM_VARIANT_XWING,
         }
+    }
+
+    /// SHA3-256 of this key's public key, in the exact byte layout of the
+    /// public key PEM's contents (for the hybrid: X25519 key, then the ML-KEM
+    /// key). Lets signcrypt check that a signature was made for this
+    /// recipient, whatever form the private key came in (plain,
+    /// passphrase-protected or hardware-backed), without deriving the key
+    /// from the PEM a second time.
+    fn public_key_hash(&self) -> [u8; 32] {
+        use sha3::{Digest, Sha3_256};
+        let ek = |size, seed: &LockedSecret<64>| ActiveKemBackend::ek_from_seed(size, seed);
+        let bytes = match self {
+            DkVariant::Kem512(seed) => ek(KemSize::Kem512, seed),
+            DkVariant::Kem768(seed) => ek(KemSize::Kem768, seed),
+            DkVariant::Kem1024(seed) => ek(KemSize::Kem1024, seed),
+            DkVariant::HybridKem768 { x25519_sk, ml_seed } => {
+                let mut b = X25519PublicKey::from(x25519_sk).as_bytes().to_vec();
+                b.extend_from_slice(&ek(KemSize::Kem768, ml_seed));
+                b
+            }
+            DkVariant::XWing(dk) => crate::xwing::ek_bytes(dk),
+        };
+        Sha3_256::digest(&bytes).into()
     }
 }
 
@@ -103,6 +128,8 @@ pub(crate) struct StreamDecryptState {
     pub v2_plaintext: Option<Zeroizing<Vec<u8>>>,
     /// SHA3-256 key commitment bound into the first chunk AAD (see `compute_key_commitment`).
     pub key_commitment: [u8; 32],
+    /// SHA3-256 of the decrypting key's public key (`DkVariant::public_key_hash`).
+    pub recipient_key_hash: [u8; 32],
 }
 
 /// Decrypts a v2 (whole-file) `.pqf` payload. Kept for library consumers and
@@ -802,6 +829,7 @@ fn find_session_key(
     entries: &[(u16, &[u8], &[u8; WRAPPED_KEY_LEN])],
 ) -> Result<LockedSecret<32>, PqfileError> {
     let dk_variant = dk.kem_variant();
+    let prepared = dk.prepare();
     let mut found: Option<LockedSecret<32>> = None;
     let mut slots_tried: usize = 0;
     // For v4 files, each slot carries an explicit kem_variant field in the header.
@@ -814,7 +842,7 @@ fn find_session_key(
             continue;
         }
         slots_tried += 1;
-        let ss = decapsulate_shared_secret(dk, kem_ciphertext)?;
+        let ss = prepared.decapsulate(kem_ciphertext)?;
         if let Ok(k) = unwrap_session_key(wrapped_key, &ss) {
             if found.is_none() {
                 found = Some(k);
@@ -841,10 +869,11 @@ fn find_session_key_v8(
     entries: &[RecipientEntryV8],
 ) -> Result<LockedSecret<32>, PqfileError> {
     let ct_len = ct_len_for_variant(dk.kem_variant())?;
+    let prepared = dk.prepare();
     let mut found: Option<LockedSecret<32>> = None;
     for entry in entries {
         let kem_ct = &entry.padded_ct[..ct_len];
-        let ss = decapsulate_shared_secret(dk, kem_ct)?;
+        let ss = prepared.decapsulate(kem_ct)?;
         if let Ok(k) = unwrap_session_key(&entry.wrapped_key, &ss) {
             if found.is_none() {
                 found = Some(k);
@@ -890,6 +919,7 @@ pub(crate) fn decapsulate_stream_init(
     passphrase: Option<&str>,
 ) -> Result<StreamDecryptState, PqfileError> {
     let (dk, version) = init_stream_decrypt(privkey_pem, passphrase, reader)?;
+    let recipient_key_hash = dk.public_key_hash();
 
     match version_layout(version) {
         VERSION | VERSION_V3 | VERSION_V5 => {
@@ -933,6 +963,7 @@ pub(crate) fn decapsulate_stream_init(
                     v2_plaintext: Some(plaintext),
                     // v2 predates the commitment scheme; never expose one.
                     key_commitment: [0u8; 32],
+                    recipient_key_hash,
                 })
             } else {
                 Ok(StreamDecryptState {
@@ -944,6 +975,7 @@ pub(crate) fn decapsulate_stream_init(
                     nonce: header.nonce,
                     v2_plaintext: None,
                     key_commitment,
+                    recipient_key_hash,
                 })
             }
         }
@@ -964,6 +996,7 @@ pub(crate) fn decapsulate_stream_init(
                 nonce: session.nonce,
                 v2_plaintext: None,
                 key_commitment,
+                recipient_key_hash,
             })
         }
         VERSION_V6 => Err(PqfileError::CompressionNotSupported),
@@ -1060,18 +1093,18 @@ pub(crate) fn decrypt_v3_chunks(
         .expect("BASE_NONCE_LEN <= NONCE_LEN; parameter type guarantees 12 bytes");
 
     let max_chunk = chunk_size + 16;
-    let mut current = vec![0u8; max_chunk];
-    let mut current_len = fill_chunk(reader, &mut current)?;
+    let mut current = Vec::new();
+    let mut current_len = fill_chunk_vec(reader, &mut current, max_chunk)?;
 
     if current_len == 0 {
         return Err(PqfileError::DecryptionFailure);
     }
 
-    let mut next = vec![0u8; max_chunk];
+    let mut next = Vec::new();
     let mut counter: u32 = 0;
 
     loop {
-        let next_len = fill_chunk(reader, &mut next)?;
+        let next_len = fill_chunk_vec(reader, &mut next, max_chunk)?;
         let is_last = next_len == 0;
 
         let cn = chunk_nonce(base_nonce, counter);
@@ -1134,7 +1167,8 @@ fn locked_seed(seed: &[u8]) -> Result<LockedSecret<64>, PqfileError> {
 }
 
 fn derive_dk(privkey_pem: &str, passphrase: Option<&str>) -> Result<DkVariant, PqfileError> {
-    let pem = pem::parse(privkey_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let pem = crate::secret_pem::parse(privkey_pem)
+        .map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
     let raw = pem.contents();
 
     match pem.tag() {
@@ -1162,6 +1196,10 @@ fn derive_dk(privkey_pem: &str, passphrase: Option<&str>) -> Result<DkVariant, P
             let mut seed_arr = Zeroizing::new([0u8; HYBRID_SEED_LEN_768]);
             seed_arr.copy_from_slice(&seed);
             derive_hybrid_dk_from_seed(&seed_arr)
+        }
+        t if t == hardware::HW_TAG_XWING => {
+            let seed = hardware::load_seed(raw)?;
+            xwing_dk(&seed)
         }
         // ── Passphrase-encrypted keys ─────────────────────────────────────────
         t if t == PRIV_ENC_TAG_512 => {
@@ -1198,10 +1236,22 @@ fn derive_dk(privkey_pem: &str, passphrase: Option<&str>) -> Result<DkVariant, P
             seed.copy_from_slice(raw);
             derive_hybrid_dk_from_seed(&seed)
         }
+        t if t == PRIV_ENC_TAG_XWING => {
+            let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
+            let seed = passphrase::decrypt_xwing_seed(raw, pp)?;
+            xwing_dk(seed.as_slice())
+        }
+        t if t == PRIV_TAG_XWING => xwing_dk(raw),
         _ => Err(PqfileError::InvalidPem(
             "unrecognised private key tag".to_owned(),
         )),
     }
+}
+
+fn xwing_dk(seed: &[u8]) -> Result<DkVariant, PqfileError> {
+    Ok(DkVariant::XWing(Box::new(crate::xwing::dk_from_seed(
+        seed,
+    )?)))
 }
 
 fn derive_hybrid_dk_from_seed(seed: &[u8; HYBRID_SEED_LEN_768]) -> Result<DkVariant, PqfileError> {
@@ -1214,71 +1264,86 @@ fn derive_hybrid_dk_from_seed(seed: &[u8; HYBRID_SEED_LEN_768]) -> Result<DkVari
     Ok(DkVariant::HybridKem768 { x25519_sk, ml_seed })
 }
 
+/// One-shot decapsulation, for formats with a single KEM ciphertext.
 fn decapsulate_shared_secret(
     dk: &DkVariant,
     kem_ct_bytes: &[u8],
 ) -> Result<LockedSecret<32>, PqfileError> {
-    match dk {
-        DkVariant::Kem512(seed) => {
-            if kem_ct_bytes.len() != KEM_CT_LEN_512 {
-                return Err(PqfileError::InvalidKeyLength {
-                    expected: KEM_CT_LEN_512,
-                    got: kem_ct_bytes.len(),
-                });
-            }
-            let ss = ActiveKemBackend::decapsulate(KemSize::Kem512, seed, kem_ct_bytes);
-            let mut ss_bytes = LockedSecret::<32>::zeroed();
-            ss_bytes.copy_from_slice(ss.as_slice());
-            Ok(ss_bytes)
-        }
-        DkVariant::Kem768(seed) => {
-            if kem_ct_bytes.len() != KEM_CT_LEN_768 {
-                return Err(PqfileError::InvalidKeyLength {
-                    expected: KEM_CT_LEN_768,
-                    got: kem_ct_bytes.len(),
-                });
-            }
-            let ss = ActiveKemBackend::decapsulate(KemSize::Kem768, seed, kem_ct_bytes);
-            let mut ss_bytes = LockedSecret::<32>::zeroed();
-            ss_bytes.copy_from_slice(ss.as_slice());
-            Ok(ss_bytes)
-        }
-        DkVariant::Kem1024(seed) => {
-            if kem_ct_bytes.len() != KEM_CT_LEN_1024 {
-                return Err(PqfileError::InvalidKeyLength {
-                    expected: KEM_CT_LEN_1024,
-                    got: kem_ct_bytes.len(),
-                });
-            }
-            let ss = ActiveKemBackend::decapsulate(KemSize::Kem1024, seed, kem_ct_bytes);
-            let mut ss_bytes = LockedSecret::<32>::zeroed();
-            ss_bytes.copy_from_slice(ss.as_slice());
-            Ok(ss_bytes)
-        }
-        DkVariant::HybridKem768 { x25519_sk, ml_seed } => {
-            if kem_ct_bytes.len() != HYBRID_CT_LEN_768 {
-                return Err(PqfileError::InvalidKeyLength {
-                    expected: HYBRID_CT_LEN_768,
-                    got: kem_ct_bytes.len(),
-                });
-            }
-            let eph_pk_bytes: [u8; 32] = kem_ct_bytes[..32]
-                .try_into()
-                .expect("HYBRID_CT_LEN_768 > 32; length checked above");
-            let eph_pk = X25519PublicKey::from(eph_pk_bytes);
-            // SharedSecret zeroizes itself on drop (x25519-dalek "zeroize" feature).
-            let x25519_ss = x25519_sk.diffie_hellman(&eph_pk);
+    dk.prepare().decapsulate(kem_ct_bytes)
+}
 
-            let ml_ct_bytes = &kem_ct_bytes[32..];
-            if ml_ct_bytes.len() != KEM_CT_LEN_768 {
-                return Err(PqfileError::InvalidKeyLength {
-                    expected: KEM_CT_LEN_768,
-                    got: ml_ct_bytes.len(),
-                });
-            }
-            let ml_ss = ActiveKemBackend::decapsulate(KemSize::Kem768, ml_seed, ml_ct_bytes);
+type KemPrepared = <ActiveKemBackend as KemBackend>::Prepared;
 
-            hybrid_hkdf(x25519_ss.as_bytes(), ml_ss.as_slice())
+/// A [`DkVariant`] ready to decapsulate. ML-KEM private keys are kept as
+/// 64-byte seeds in locked memory and have to be expanded (a full ML-KEM key
+/// generation, about 40% of a decapsulation) before use. The multi-recipient
+/// slot searches build one of these per file instead of expanding the seed
+/// again for every slot. The expanded key lives only as long as the search
+/// and is wiped on drop by the KEM backend. (X-Wing keys can't be held
+/// expanded: the `x-wing` crate re-derives them inside every call.)
+enum PreparedDk<'a> {
+    MlKem {
+        ct_len: usize,
+        dk: KemPrepared,
+    },
+    Hybrid {
+        x25519_sk: &'a X25519StaticSecret,
+        ml_dk: KemPrepared,
+    },
+    XWing(&'a crate::xwing::DecapsulationKey),
+}
+
+impl DkVariant {
+    fn prepare(&self) -> PreparedDk<'_> {
+        let ml_kem = |size, ct_len, seed: &LockedSecret<64>| PreparedDk::MlKem {
+            ct_len,
+            dk: ActiveKemBackend::prepare(size, seed),
+        };
+        match self {
+            DkVariant::Kem512(seed) => ml_kem(KemSize::Kem512, KEM_CT_LEN_512, seed),
+            DkVariant::Kem768(seed) => ml_kem(KemSize::Kem768, KEM_CT_LEN_768, seed),
+            DkVariant::Kem1024(seed) => ml_kem(KemSize::Kem1024, KEM_CT_LEN_1024, seed),
+            DkVariant::HybridKem768 { x25519_sk, ml_seed } => PreparedDk::Hybrid {
+                x25519_sk,
+                ml_dk: ActiveKemBackend::prepare(KemSize::Kem768, ml_seed),
+            },
+            DkVariant::XWing(dk) => PreparedDk::XWing(dk),
+        }
+    }
+}
+
+impl PreparedDk<'_> {
+    fn decapsulate(&self, kem_ct_bytes: &[u8]) -> Result<LockedSecret<32>, PqfileError> {
+        match self {
+            PreparedDk::MlKem { ct_len, dk } => {
+                if kem_ct_bytes.len() != *ct_len {
+                    return Err(PqfileError::InvalidKeyLength {
+                        expected: *ct_len,
+                        got: kem_ct_bytes.len(),
+                    });
+                }
+                let ss = ActiveKemBackend::decapsulate_prepared(dk, kem_ct_bytes);
+                let mut ss_bytes = LockedSecret::<32>::zeroed();
+                ss_bytes.copy_from_slice(ss.as_slice());
+                Ok(ss_bytes)
+            }
+            PreparedDk::Hybrid { x25519_sk, ml_dk } => {
+                if kem_ct_bytes.len() != HYBRID_CT_LEN_768 {
+                    return Err(PqfileError::InvalidKeyLength {
+                        expected: HYBRID_CT_LEN_768,
+                        got: kem_ct_bytes.len(),
+                    });
+                }
+                // HYBRID_CT_LEN_768 = 32 + KEM_CT_LEN_768, checked just above.
+                let (eph_pk_bytes, ml_ct_bytes) = kem_ct_bytes.split_at(32);
+                let eph_pk_bytes: [u8; 32] = eph_pk_bytes.try_into().expect("32-byte split");
+                let eph_pk = X25519PublicKey::from(eph_pk_bytes);
+                // SharedSecret zeroizes itself on drop (x25519-dalek "zeroize" feature).
+                let x25519_ss = x25519_sk.diffie_hellman(&eph_pk);
+                let ml_ss = ActiveKemBackend::decapsulate_prepared(ml_dk, ml_ct_bytes);
+                hybrid_hkdf(x25519_ss.as_bytes(), ml_ss.as_slice())
+            }
+            PreparedDk::XWing(dk) => crate::xwing::decapsulate(dk, kem_ct_bytes),
         }
     }
 }
@@ -1336,8 +1401,8 @@ pub fn decrypt_stream_parallel(
         header.compression_algo,
     );
 
-    let mut first = vec![0u8; max_chunk];
-    let first_len = fill_chunk(reader, &mut first)?;
+    let mut first = Vec::new();
+    let first_len = fill_chunk_vec(reader, &mut first, max_chunk)?;
     if first_len == 0 {
         return Err(PqfileError::DecryptionFailure);
     }
@@ -1351,8 +1416,8 @@ pub fn decrypt_stream_parallel(
             batch.push(c);
         }
         while batch.len() < batch_size {
-            let mut buf = vec![0u8; max_chunk];
-            let n = fill_chunk(reader, &mut buf)?;
+            let mut buf = Vec::new();
+            let n = fill_chunk_vec(reader, &mut buf, max_chunk)?;
             if n == 0 {
                 break;
             }
@@ -1362,8 +1427,8 @@ pub fn decrypt_stream_parallel(
             break;
         }
 
-        let mut peek = vec![0u8; max_chunk];
-        let peek_len = fill_chunk(reader, &mut peek)?;
+        let mut peek = Vec::new();
+        let peek_len = fill_chunk_vec(reader, &mut peek, max_chunk)?;
         let batch_is_final = peek_len == 0;
         if !batch_is_final {
             carry = Some((peek, peek_len));
@@ -1537,7 +1602,7 @@ mod tests {
 
     #[test]
     fn decrypt_bytes_rejects_v3_file() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let mut reader: &[u8] = b"payload";
         let mut writer = Vec::new();
         encrypt_stream(&pub_pem, 7, CHUNK_SIZE, &mut reader, &mut writer).unwrap();
@@ -1550,7 +1615,7 @@ mod tests {
 
     #[test]
     fn decrypt_bytes_rejects_v5_file() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let mut reader: &[u8] = b"payload";
         let mut writer = Vec::new();
         encrypt_stream(&pub_pem, 7, 4096, &mut reader, &mut writer).unwrap();
@@ -1579,7 +1644,7 @@ mod tests {
 
     #[test]
     fn decrypt_stream_handles_v2_file() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"v2 backward compat check";
         let pqf = encrypt_bytes(&pub_pem, plaintext).unwrap();
         let mut reader: &[u8] = &pqf;
@@ -1592,7 +1657,7 @@ mod tests {
 
     #[test]
     fn stream_roundtrip_empty() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext: &[u8] = &[];
         let mut enc_out = Vec::new();
         encrypt_stream(&pub_pem, 0, CHUNK_SIZE, &mut { plaintext }, &mut enc_out).unwrap();
@@ -1604,7 +1669,7 @@ mod tests {
 
     #[test]
     fn stream_roundtrip_small() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"small streaming payload";
         let mut enc_out = Vec::new();
         encrypt_stream(
@@ -1623,7 +1688,7 @@ mod tests {
 
     #[test]
     fn stream_roundtrip_exact_chunk_boundary() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = vec![0xDDu8; CHUNK_SIZE];
         let mut enc_out = Vec::new();
         encrypt_stream(
@@ -1642,7 +1707,7 @@ mod tests {
 
     #[test]
     fn stream_roundtrip_multi_chunk() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext: Vec<u8> = (0..u8::MAX).cycle().take(CHUNK_SIZE * 3 + 7).collect();
         let mut enc_out = Vec::new();
         encrypt_stream(
@@ -1686,7 +1751,7 @@ mod tests {
 
     #[test]
     fn stream_decrypt_rejects_truncated_ciphertext() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = vec![0u8; CHUNK_SIZE + 100];
         let mut enc_out = Vec::new();
         encrypt_stream(
@@ -1709,7 +1774,7 @@ mod tests {
 
     #[test]
     fn stream_decrypt_truncated_mid_stream_returns_truncated_error() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         // Three chunks: keep the first two complete ciphertext chunks; drop the third.
         let plaintext = vec![0u8; 2 * CHUNK_SIZE + 100];
         let mut enc_out = Vec::new();
@@ -1733,7 +1798,7 @@ mod tests {
 
     #[test]
     fn stream_decrypt_rejects_tampered_chunk() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"tamper test payload";
         let mut enc_out = Vec::new();
         encrypt_stream(
@@ -1874,7 +1939,7 @@ mod tests {
 
     #[test]
     fn stream_roundtrip_custom_chunk_size_small() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"custom chunk size roundtrip";
         let mut enc_out = Vec::new();
         encrypt_stream(
@@ -1893,7 +1958,7 @@ mod tests {
 
     #[test]
     fn stream_roundtrip_custom_chunk_size_multi_chunk() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext: Vec<u8> = (0u8..=255).cycle().take(1024 * 3 + 17).collect();
         let chunk_size = 1024;
         let mut enc_out = Vec::new();
@@ -1914,7 +1979,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn v6_roundtrip_small() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"compress-then-encrypt roundtrip";
         let mut enc_out = Vec::new();
         encrypt_stream_compressed(
@@ -1942,7 +2007,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn v6_roundtrip_multi_chunk() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         // Repeated pattern compresses well.
         let plaintext: Vec<u8> = (0u8..=63).cycle().take(CHUNK_SIZE * 2 + 17).collect();
         let mut enc_out = Vec::new();
@@ -1964,7 +2029,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn v6_compressed_ciphertext_smaller_than_v3_for_compressible_input() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         // Highly compressible: 256 KiB of zeros.
         let plaintext = vec![0u8; 256 * 1024];
 
@@ -2006,7 +2071,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn v6_roundtrip_rejects_tampered_chunk() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"v6 tamper test";
         let mut enc_out = Vec::new();
         encrypt_stream_compressed(
@@ -2035,7 +2100,7 @@ mod tests {
 
     #[test]
     fn v5_roundtrip_rejects_tampered_chunk() {
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"v5 tamper test";
         let mut enc_out = Vec::new();
         encrypt_stream(
@@ -2064,7 +2129,7 @@ mod tests {
     #[test]
     fn parallel_decrypt_roundtrip_small() {
         use crate::encrypt::encrypt_stream_parallel;
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"parallel decrypt small";
         let mut ct = Vec::new();
         encrypt_stream_parallel(
@@ -2084,7 +2149,7 @@ mod tests {
     #[test]
     fn parallel_decrypt_roundtrip_multi_batch() {
         use crate::encrypt::encrypt_stream_parallel;
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext: Vec<u8> = (0u8..=255).cycle().take(CHUNK_SIZE * 12 + 3).collect();
         let mut ct = Vec::new();
         encrypt_stream_parallel(
@@ -2104,7 +2169,7 @@ mod tests {
     #[test]
     fn parallel_decrypt_falls_back_for_non_v3_v5() {
         // Encrypt with standard (v3) then parallel-decrypt should still work.
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext = b"fallback test";
         let mut ct = Vec::new();
         encrypt_stream(
@@ -2125,7 +2190,7 @@ mod tests {
     #[test]
     fn parallel_decrypt_truncated_mid_stream_returns_truncated_error() {
         use crate::format::HEADER_LEN_768;
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         // Three chunks so truncation drops the third; counter > 0 when failure occurs.
         let plaintext = vec![0u8; 2 * CHUNK_SIZE + 100];
         let mut enc_out = Vec::new();
@@ -2196,7 +2261,7 @@ mod tests {
     #[test]
     fn decrypt_stream_with_progress_fires_and_accurate() {
         use std::sync::{Arc, Mutex};
-        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let (pub_pem, priv_pem) = crate::keygen::keygen_bytes(768, None).unwrap();
         let plaintext: Vec<u8> = (0u8..=255).cycle().take(CHUNK_SIZE * 2 + 77).collect();
         let mut ct = Vec::new();
         encrypt_stream(

@@ -257,7 +257,11 @@ impl PqfileApp {
     }
 
     fn do_signdecrypt(&mut self) {
-        let priv_pem = match self.signdecrypt_privkey.as_str().map(str::to_owned) {
+        let priv_pem = match self
+            .signdecrypt_privkey
+            .as_str()
+            .map(|s| zeroize::Zeroizing::new(s.to_owned()))
+        {
             Some(s) => s,
             None => {
                 self.signdecrypt_status =

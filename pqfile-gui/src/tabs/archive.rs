@@ -297,7 +297,11 @@ impl PqfileApp {
     }
 
     fn do_archive_extract(&mut self) {
-        let priv_pem = match self.extract_privkey.as_str().map(str::to_owned) {
+        let priv_pem = match self
+            .extract_privkey
+            .as_str()
+            .map(|s| zeroize::Zeroizing::new(s.to_owned()))
+        {
             Some(s) => s,
             None => {
                 self.extract_status = OpStatus::Err("Load a private key first.".to_owned());

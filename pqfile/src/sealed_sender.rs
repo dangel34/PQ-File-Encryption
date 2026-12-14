@@ -94,7 +94,7 @@ pub fn identity_keygen_bytes(
         let body = crate::passphrase::encrypt_identity_seed(&seed, pp)?;
         pem::encode(&Pem::new(IDENTITY_PRIV_ENC_TAG, body))
     } else {
-        pem::encode(&Pem::new(IDENTITY_PRIV_TAG, seed.to_vec()))
+        crate::secret_pem::encode(IDENTITY_PRIV_TAG, seed.as_slice())
     };
 
     let pk_fingerprint = crate::keygen::fingerprint(pk.as_bytes());
@@ -137,7 +137,7 @@ pub fn identity_keygen(
 /// Mirrors [`crate::keygen::is_encrypted_key`] for the CLI's passphrase-prompt logic.
 #[must_use]
 pub fn is_identity_key_encrypted(pem_str: &str) -> bool {
-    pem::parse(pem_str)
+    crate::secret_pem::parse(pem_str)
         .map(|p| p.tag() == IDENTITY_PRIV_ENC_TAG)
         .unwrap_or(false)
 }
@@ -146,7 +146,8 @@ fn parse_identity_sk(
     sk_pem: &str,
     passphrase: Option<&str>,
 ) -> Result<X25519StaticSecret, PqfileError> {
-    let parsed = pem::parse(sk_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let parsed =
+        crate::secret_pem::parse(sk_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
     let seed: Zeroizing<[u8; IDENTITY_SEED_LEN]> = match parsed.tag() {
         IDENTITY_PRIV_TAG => {
             if parsed.contents().len() != IDENTITY_SEED_LEN {

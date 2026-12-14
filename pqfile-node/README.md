@@ -55,10 +55,24 @@ const { publicKey, privateKey } = await pqfile.keygen(undefined, "correct horse 
 const plaintext = await pqfile.decryptBytes(privateKey, ciphertext, "correct horse battery staple");
 ```
 
-Hybrid X25519 + ML-KEM-768 (defense in depth against a future ML-KEM break):
+X-Wing, ML-KEM-768 + X25519 (defense in depth against a future ML-KEM break):
 
 ```js
-const { publicKey, privateKey } = await pqfile.keygenHybrid();
+const { publicKey, privateKey } = await pqfile.keygenXwing();
+```
+
+`keygenHybrid()` still makes the older X25519 + ML-KEM-768 hybrid keys. Prefer
+X-Wing for new keys: it is the standards-track construction (the same KEM as
+age's `age1pq1` recipients).
+
+Use and make age post-quantum keys (`age-keygen -pq`). They are X-Wing keys, so
+the conversion keeps the same key:
+
+```js
+const { publicKey, privateKey } = await pqfile.importAgeIdentity(identityText);
+const identityFile = await pqfile.exportAgeIdentity(privateKey); // unencrypted, age-keygen format
+const recipient = pqfile.ageRecipient(publicKey);                 // "age1pq1..."
+const ciphertext = await pqfile.encryptBytes(pqfile.ageRecipientToPem(recipient), Buffer.from("hi"));
 ```
 
 ## Errors
@@ -71,7 +85,8 @@ stable numeric error code from
 ## Scope
 
 This wraps `pqfile::encrypt`/`pqfile::decrypt`'s single-recipient streaming
-path only (`keygen`/`keygenHybrid`/`encryptBytes`/`decryptBytes`/`encryptFile`/`decryptFile`).
+path only (`keygen`/`keygenXwing`/`keygenHybrid`/`encryptBytes`/`decryptBytes`/`encryptFile`/`decryptFile`),
+plus the age key conversions (`importAgeIdentity`/`exportAgeIdentity`/`ageRecipient`/`ageRecipientToPem`).
 Multi-recipient encryption, signing/`signcrypt`, Shamir sharing, certificates,
 and the other CLI features are not yet exposed here - see
 `docs/ROADMAP.md`, "Python, Node.js, and mobile bindings", for status.

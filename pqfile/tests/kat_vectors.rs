@@ -3,16 +3,17 @@
 //! `testvectors_v1/mldsa_65_verify_test.json`) and SLH-DSA-SHAKE-192f (NIST's own
 //! ACVP-Server sample vectors, <https://github.com/usnistgov/ACVP-Server>,
 //! `gen-val/json-files/SLH-DSA-{sigVer,sigGen}-FIPS205/internalProjection.json`),
-//! run through pqfile's own public `sign::verify_bytes` call site. Unlike a
+//! run through pqfile's own public `sign::verify_bytes_without_context` call site. Unlike a
 //! sign-then-verify roundtrip test, the expected result here comes from an
 //! independent reference implementation, so a bug that is wrong the same way on
 //! both the sign and verify side can't hide. Only a small sample is vendored
 //! inline, not a full corpus copy. All vectors use an empty/absent context string,
-//! since pqfile's `verify_bytes` has no context-string parameter. See
+//! which is why they go through `verify_bytes_without_context`: pqfile's own
+//! signatures always carry a domain context (see `sign::SigDomain`). See
 //! docs/ROADMAP.md, "NIST KAT/ACVP test vectors".
 
 use pem::Pem;
-use pqfile::sign::verify_bytes;
+use pqfile::sign::verify_bytes_without_context as verify_bytes;
 
 fn from_hex(s: &str) -> Vec<u8> {
     (0..s.len())

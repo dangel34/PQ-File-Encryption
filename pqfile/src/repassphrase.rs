@@ -1,7 +1,9 @@
 use pem::Pem;
 
 use crate::error::PqfileError;
-use crate::keygen::{PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768};
+use crate::keygen::{
+    PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768, PRIV_ENC_TAG_XWING,
+};
 use crate::passphrase;
 use crate::sealed_sender::{IDENTITY_PRIV_ENC_TAG, IDENTITY_PRIV_TAG, IDENTITY_PUB_TAG};
 use crate::sign::{SK_ENC_TAG, SK_TAG, SLH_SK_ENC_TAG, SLH_SK_TAG, SLH_VK_TAG, VK_TAG};
@@ -42,7 +44,8 @@ pub fn repassphrase(
     new_passphrase: &str,
     from_legacy: bool,
 ) -> Result<RepassphraseResult, PqfileError> {
-    let parsed = pem::parse(privkey_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let parsed = crate::secret_pem::parse(privkey_pem)
+        .map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
 
     let new_pem = match parsed.tag() {
         // ── ML-KEM-512/768/1024 encrypted keys (64-byte seed) ────────────────
@@ -64,6 +67,14 @@ pub fn repassphrase(
                 passphrase::decrypt_hybrid_seed(parsed.contents(), old_passphrase)?
             };
             let new_body = passphrase::encrypt_hybrid_seed(&seed, new_passphrase)?;
+            pem::encode(&Pem::new(t, new_body))
+        }
+
+        // ── X-Wing encrypted key (32-byte seed) ──────────────────────────────
+        // No legacy p=1 fallback: X-Wing keys postdate the Argon2 migration.
+        t @ PRIV_ENC_TAG_XWING => {
+            let seed = passphrase::decrypt_xwing_seed(parsed.contents(), old_passphrase)?;
+            let new_body = passphrase::encrypt_xwing_seed(&seed, new_passphrase)?;
             pem::encode(&Pem::new(t, new_body))
         }
 

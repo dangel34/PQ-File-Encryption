@@ -69,10 +69,23 @@ We will coordinate the disclosure timeline with you and credit you in the releas
 pqfile is built on the following invariants. Any proposal that weakens them is treated as a breaking change and requires a major version bump.
 
 **Post-quantum confidentiality**
-Key encapsulation uses ML-KEM (NIST FIPS 203). Three key types are supported: ML-KEM-768 (security category 3), ML-KEM-1024 (security category 5), and a hybrid X25519+ML-KEM-768 mode. All three are believed to be secure against both classical and quantum adversaries. The hybrid mode additionally provides classical security guarantees from X25519 Diffie-Hellman, so encryption is secure under either classical or quantum assumptions, whichever holds in the future.
+Key encapsulation uses ML-KEM (NIST FIPS 203). Five key types are supported:
+
+- ML-KEM-512 (security category 1)
+- ML-KEM-768 (security category 3)
+- ML-KEM-1024 (security category 5)
+- X-Wing (ML-KEM-768 + X25519, `draft-connolly-cfrg-xwing-kem`)
+- the older hybrid X25519+ML-KEM-768 mode
+
+All are believed to be secure against both classical and quantum adversaries. The two hybrids also get classical security from X25519 Diffie-Hellman, so encryption stays secure under either classical or quantum assumptions, whichever holds in the future.
+
+X-Wing is the recommended hybrid for new keys. Its SHA3-256 combiner has a published security proof, and it is the same KEM as MLKEM768-X25519 in `draft-ietf-hpke-pq` and age's `age1pq1` recipients. The older hybrid's HKDF combiner has no such analysis, but it stays supported.
+
+**Classical-only features and the `--pq-only` policy**
+A few features rest on classical public-key cryptography alone and are not post-quantum: sealed sender (`identity-keygen`/`seal`/`unseal`, static-static X25519), `import-key` from an SSH key (derives an ML-KEM key from an Ed25519 SSH key, so it is only as strong as that key; importing an age post-quantum identity is allowed, since it is an X-Wing key), and time-lock encryption (`--tlock-round`/`--tlock`, BLS12-381 pairings). `migrate` (the `age-migrate` feature) decrypts classic X25519 and scrypt age files, but only to re-encrypt them to X-Wing, so it is allowed. The CLI's global `--pq-only` flag, the `PQFILE_PQC_REQUIRED=1` environment variable, or `pq_only = true` in the config file makes the CLI refuse all of them. ML-KEM, X-Wing, hybrid X25519+ML-KEM, ML-DSA, SLH-DSA, certificates, and the symmetric passphrase/keyfile/FIDO2 modes stay allowed. The policy is a CLI guard only; the library and GUI don't enforce it.
 
 **KEM variant error reporting**
-If a private key's KEM variant (512, 768, 1024, or hybrid) does not match the variant recorded in the file header, `decrypt_stream` returns `PqfileError::KemVariantMismatch { key, file }` with both variant identifiers. This is a distinct error from `UnsupportedKem`, which is returned only when an entirely unrecognised variant identifier appears in on-disk data. Callers can pattern-match to present a precise diagnostic.
+If a private key's KEM variant (512, 768, 1024, X-Wing, or hybrid) does not match the variant recorded in the file header, `decrypt_stream` returns `PqfileError::KemVariantMismatch { key, file }` with both variant identifiers. This is a distinct error from `UnsupportedKem`, which is returned only when an entirely unrecognised variant identifier appears in on-disk data. Callers can pattern-match to present a precise diagnostic.
 
 **Authenticated encryption**
 Symmetric encryption uses ChaCha20-Poly1305 (RFC 8439). For v2 (whole-file) format, the entire `.pqf` header is passed as AEAD additional data so any single-byte modification to the header or payload fails decryption before plaintext is returned. For v3 and later (streaming) formats, the payload is split into chunks; each chunk carries its own AEAD tag. The per-chunk AAD contains a position counter and an end-of-stream flag, so truncation and reordering attacks are detected.
@@ -81,13 +94,19 @@ Symmetric encryption uses ChaCha20-Poly1305 (RFC 8439). For v2 (whole-file) form
 The first chunk's AAD additionally carries a 32-byte SHA3-256 key commitment binding the chunk-0 tag to the session key, base nonce, and original size, so a ciphertext cannot be crafted to decrypt successfully under two different keys. Files written by the current version set `VERSION_AUTH_BIT` (bit 7 of the version byte) and use a v3 commitment definition that also binds the header fields whose tampering was not previously self-healing: the chunk size (v5/v6), the compression algorithm byte (v6), and the v10 Argon2id salt, parameters, and flags. Stripping or adding the bit also fails authentication, since the two definitions use distinct domain-separation contexts. The version byte and KEM variant field are deliberately excluded: both change during zero-copy `rekey`, and tampering with either is self-healing (a structural misparse or wrong shared secret ending in a tag failure). See FORMAT.md section 4.4 for the exact preimages.
 
 **Fresh randomness per file**
-A new ML-KEM encapsulation and a new random base nonce are generated independently for every encryption operation using the OS CSPRNG (`getrandom`). In hybrid mode, a fresh ephemeral X25519 scalar is also generated per encryption. Nonce reuse is structurally impossible under normal usage.
+A new ML-KEM encapsulation and a new random base nonce are generated independently for every encryption operation using the OS CSPRNG (`getrandom`). With X-Wing or hybrid keys, a fresh ephemeral X25519 scalar is also generated per encryption. Nonce reuse is structurally impossible under normal usage.
 
 **Bounded memory for whole-file and async decrypt/encrypt paths**
 `decrypt_v2_payload` (used by the v2 whole-file format) and the `async` feature's `encrypt_stream_async`/`decrypt_stream_async` cap their internal `read_to_end` calls at `MAX_ORIGINAL_SIZE` (plus a small fixed slack for framing overhead), so a stream with an unbounded or oversized tail cannot force unbounded memory allocation before any size check runs. The chunked v3/v4/v5 streaming paths read one bounded chunk at a time and were never affected.
 
 **Digital signatures**
 Signing uses ML-DSA-65 (NIST FIPS 204) by default, with SLH-DSA-SHAKE-192f (NIST FIPS 205) as a hash-based option resting on more conservative assumptions for long-lived signatures. Both sit at NIST security category 3, and the algorithm is bound to the key's PEM tag, so a key can never be used under the wrong algorithm. Signing keys are separate from encryption keys. Passphrase protection is supported for signing keys using the same Argon2id + AES-256-GCM scheme as KEM keys. Signatures are detached PEM files. Verification rejects signatures from any key other than the one used to sign.
+
+**Signature domain separation**
+Every signature carries a FIPS 204/205 context string naming what it is for: `pqfile-v1/file-signature` (detached signatures), `pqfile-v1/certificate`, `pqfile-v1/revocation-list`, `pqfile-v1/signcrypt` and `pqfile-v1/audit-record` (`sign::SigDomain`). A signature made for one purpose never verifies for another, so a CA key that signs an ordinary file cannot be tricked into issuing a certificate, and a revocation list cannot pass as a certificate. Signatures from versions before 4.5, which used the empty context, are refused with `SignatureFromOlderVersion`. Third-party signatures with an empty context can still be checked explicitly with `verify_bytes_without_context`.
+
+**Signcrypt recipient binding**
+Signcrypt signs `SHA3-256(recipient public key) || SHA3-256(plaintext)`, not just the plaintext hash. A recipient who decrypts a message and re-encrypts the same signed payload to a third party ("surreptitious forwarding") produces a file that fails verification for that third party, because their key is not the one the sender signed for. The decryptor computes the hash from its own private key, so this works for plain, passphrase-protected and hardware-backed keys.
 
 **Signcrypt write-before-verify design**
 `signdecrypt` is a streaming operation: it writes decrypted plaintext bytes to the output writer as it goes, and verifies the ML-DSA sender signature only after the full stream has been processed. Each chunk is AEAD-authenticated before output, so the plaintext content is integrity-protected throughout. However, the sender's *identity* is not confirmed until `signdecrypt` returns `Ok(())`. Callers MUST write to a `Vec<u8>` (or equivalent retractable buffer) and only act on the data after the call succeeds. Writing directly to a file or socket before the return value is checked means data from an unverified sender may already be on disk or on the wire.
@@ -110,7 +129,19 @@ Both GF(256) arithmetic primitives used in Lagrange interpolation are branchless
 Two further dudect-style harnesses cover the decrypt paths. `cargo run --release --example ct_decrypt -p pqfile` verifies that rejecting a tampered ciphertext takes the same time regardless of which tag byte was corrupted. `cargo run --release --example ct_passphrase -p pqfile` verifies that a v10 wrong-passphrase rejection takes the same time for an unrelated guess as for a near-miss differing from the real passphrase by a single character. Both use the same Welch t-test scaffolding and |t| < 4.5 pass criterion as `ct_shamir`.
 
 **Metadata protection**
-Several optional modes reduce what a ciphertext reveals beyond its contents. `--anonymous-recipients` (v8) hides recipient key types; `--pad-recipients` (v9) additionally hides the recipient count. `encrypt --pad` applies Padme padding so the ciphertext length reveals only a coarse bucket (at most ~12% overhead) rather than the exact plaintext size; decryption strips it automatically using the authenticated original-size field. `encrypt --stealth` omits the magic bytes, version byte, and KEM variant field entirely, so the output does not identify itself as pqfile ciphertext or as any particular key type; the KEM ciphertext, nonce, and payload are computationally indistinguishable from random bytes, with the caveat that the 8-byte original-size field is visibly non-random for small files (pair with `--pad` when the length itself is sensitive).
+Several optional modes reduce what a ciphertext reveals beyond its contents. They remove the fields that state metadata outright. They do **not** make KEM ciphertexts look like random bytes, so someone who runs statistics on the file can still learn part of what they hide.
+
+- `--anonymous-recipients` (v8) drops the per-slot key-type field and pads every slot to the same 1616 bytes, so key types are written nowhere in the file. `--pad-recipients` (v9) also pads the slot count to the next power of two with random dummy slots.
+- `encrypt --pad` applies Padmé padding, so the ciphertext length reveals only a coarse bucket (at most ~12% overhead) rather than the exact plaintext size. Decryption strips it automatically using the authenticated original-size field.
+- `encrypt --stealth` omits the magic bytes, version byte and KEM variant field entirely. Nothing in the output names pqfile, so file-type tools, parsers and fixed-pattern scanners don't recognise it. The 8-byte original-size field is visibly non-random for small files; pair with `--pad` when the length itself is sensitive.
+
+What these modes do not hide from a statistical observer:
+
+- **X25519 public keys are not uniform.** In hybrid and X-Wing ciphertexts, the 32-byte X25519 ephemeral key (bytes 1088 to 1119 of the KEM ciphertext) always has its top bit clear, and only about half of all 255-bit values are valid curve points. Random bytes would have that bit set half the time, so each file leaks roughly a bit or two of "this is an X25519 key", and a few files make it near certain.
+- **ML-KEM ciphertexts are not uniform.** They are polynomial coefficients mod 3329, compressed to 10 or 11 bits (4 or 5 for the last part). Rounding makes some compressed values about a third more frequent than others, and an observer who knows which ones can likely tell an ML-KEM ciphertext from random bytes from a single file.
+- **Consequences:** a stealth file looks like "probably a post-quantum KEM ciphertext", not like random data, though nothing ties it to pqfile specifically. In v8/v9 a real slot can be told apart from a random dummy slot, which weakens v9's count hiding, and where the ciphertext's bias stops and its random padding starts, plus the X25519 bit at a fixed offset, hints at each slot's key type.
+
+Truly random-looking ciphertexts need obfuscated encodings (Kemeleon for ML-KEM, Elligator2 for X25519). That is a format change, tracked in `docs/ROADMAP.md` item 40.
 
 **Multi-recipient security**
 In v4 format, a random 32-byte session key K encrypts the file payload. Each recipient's copy of K is wrapped under their KEM shared secret using AES-256-GCM with a zero nonce. The zero nonce is safe because each KEM shared secret is fresh and unique per encapsulation. A recipient with a non-matching key cannot distinguish a file addressed to them from one addressed to others.

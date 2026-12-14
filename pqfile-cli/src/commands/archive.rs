@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use pqfile::error::PqfileError;
 use pqfile::{archive, revoke};
 
-use crate::io_util::{ensure_overwrite_allowed, open_reader, AtomicOutput};
+use crate::io_util::{ensure_overwrite_allowed, open_reader, terminal_safe, AtomicOutput};
 use crate::json_util::{json_object, json_str, kv_raw, kv_str};
 use crate::prompts::maybe_prompt_passphrase;
 
@@ -159,7 +159,7 @@ pub(crate) fn run_archive(
     } else {
         println!("Archive written to {}", output.display());
         for (name, _) in &entries {
-            println!("  + {name}");
+            println!("  + {}", terminal_safe(name));
         }
     }
     Ok(())
@@ -173,7 +173,7 @@ pub(crate) fn run_extract(
     force: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
-    let privkey_pem = std::fs::read_to_string(&key)?;
+    let privkey_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
     let reader = open_reader(&input)?;
@@ -199,7 +199,7 @@ pub(crate) fn run_extract(
             );
         } else {
             for e in &manifest {
-                println!("{:>12}  {}", e.file_size, e.path);
+                println!("{:>12}  {}", e.file_size, terminal_safe(&e.path));
             }
         }
         return Ok(());
@@ -223,7 +223,7 @@ pub(crate) fn run_extract(
         );
     } else {
         for p in &paths {
-            println!("  extracted: {}", p.display());
+            println!("  extracted: {}", terminal_safe(&p.display().to_string()));
         }
     }
     Ok(())

@@ -11,9 +11,10 @@
   <a href="https://crates.io/crates/pqfile"><img src="https://img.shields.io/crates/d/pqfile.svg" alt="crates.io downloads"></a>
   <a href="https://github.com/dangel34/PQ-File-Encryption/releases/latest"><img src="https://img.shields.io/github/v/release/dangel34/PQ-File-Encryption" alt="latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/crates/l/pqfile.svg" alt="license"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/dangel34/PQ-File-Encryption"><img src="https://api.scorecard.dev/projects/github.com/dangel34/PQ-File-Encryption/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
-A quantum-resistant file encryption tool with a CLI and a cross-platform GUI. It combines post-quantum key encapsulation (ML-KEM, NIST FIPS 203) with ChaCha20-Poly1305 authenticated encryption. Four key types are supported: ML-KEM-512, ML-KEM-768, ML-KEM-1024, and a hybrid X25519+ML-KEM-768 mode. A file can be encrypted to multiple recipients in a single pass, optionally hiding key types and even recipient count from an observer.
+A quantum-resistant file encryption tool with a CLI and a cross-platform GUI. It combines post-quantum key encapsulation (ML-KEM, NIST FIPS 203) with ChaCha20-Poly1305 authenticated encryption. Five key types are supported: ML-KEM-512, ML-KEM-768, ML-KEM-1024, and two hybrids that add X25519: X-Wing (the standards-track ML-KEM-768 + X25519 KEM, recommended) and the older X25519+ML-KEM-768 mode. A file can be encrypted to multiple recipients in a single pass, optionally hiding key types and even recipient count from an observer.
 
 Digital signatures use ML-DSA-65 (NIST FIPS 204), with hash-based SLH-DSA-SHAKE-192f (NIST FIPS 205) as an option for long-lived signatures.
 
@@ -32,7 +33,7 @@ pqfile uses a hybrid approach:
 1. **ML-KEM** encapsulates a fresh random session key. Only the holder of the matching private decapsulation key can recover it.
 2. **ChaCha20-Poly1305** encrypts the file contents under that session key using the STREAM construction (64 KiB chunks by default). Each chunk is independently authenticated and position-bound so truncation and reordering attacks are detected.
 
-The optional **hybrid mode** (`--hybrid`) adds X25519 Diffie-Hellman to the key exchange so the encryption is secure under either classical _or_ quantum assumptions, whichever holds in the future.
+The optional **X-Wing keys** (`--xwing`) add X25519 Diffie-Hellman to the key exchange so the encryption is secure under either classical _or_ quantum assumptions, whichever holds in the future. X-Wing is the hybrid KEM from `draft-connolly-cfrg-xwing-kem` (the same construction as MLKEM768-X25519 in `draft-ietf-hpke-pq` and age's `age1pq1` recipients), with a published security proof. The older `--hybrid` mode does the same job with a pqfile-specific HKDF combiner and stays fully supported.
 
 ---
 
@@ -41,7 +42,8 @@ The optional **hybrid mode** (`--hybrid`) adds X25519 Diffie-Hellman to the key 
 | Component                        | Standard / Specification                                |
 |----------------------------------|-----------------------------------------------------------|
 | Key encapsulation (standard)      | ML-KEM-512, ML-KEM-768, or ML-KEM-1024, NIST FIPS 203    |
-| Key encapsulation (hybrid)        | X25519 + ML-KEM-768, key combined via HKDF-SHA256        |
+| Key encapsulation (X-Wing)        | ML-KEM-768 + X25519, `draft-connolly-cfrg-xwing-kem` (SHA3-256 combiner) |
+| Key encapsulation (older hybrid)  | X25519 + ML-KEM-768, key combined via HKDF-SHA256        |
 | Symmetric cipher                  | ChaCha20-Poly1305, RFC 8439                              |
 | Session key wrapping (v4/v7/v8/v9)| AES-256-GCM                                              |
 | Randomness                        | OS CSPRNG via `getrandom`                                |
@@ -158,7 +160,10 @@ pqfile keygen --out ./keys --level 512
 # ML-KEM-1024 (192-bit post-quantum security)
 pqfile keygen --out ./keys --level 1024
 
-# Hybrid X25519 + ML-KEM-768 (secure under classical OR quantum assumptions)
+# X-Wing: ML-KEM-768 + X25519 (secure under classical OR quantum assumptions)
+pqfile keygen --out ./keys --xwing
+
+# Older hybrid X25519 + ML-KEM-768 (still supported; prefer --xwing for new keys)
 pqfile keygen --out ./keys --hybrid
 
 # Any of the above with a passphrase-protected private key
@@ -192,6 +197,49 @@ pqfile import-key --from ~/.ssh/id_ed25519 --out ./keys
 ```
 
 This is a one-way HKDF derivation with no mathematical relationship back to the original SSH key, and the result is not interoperable with SSH. Decrypt password-protected SSH keys first: `ssh-keygen -p -f <key> -N ""`.
+
+### age interop (X-Wing keys)
+
+age 1.3+ and rage 0.13+ post-quantum keys (`age-keygen -pq`, `AGE-SECRET-KEY-PQ-1…` / `age1pq1…`) are X-Wing keys, so the same key works in both tools. Nothing is derived or re-keyed: only the text encoding changes.
+
+```bash
+# Use an existing age identity as a pqfile key (same X-Wing key)
+pqfile import-key --from ~/.config/age/identity.txt --out ./keys
+
+# Export a pqfile X-Wing key as an age identity file (works with age -d -i)
+pqfile export-age --key ./keys/privkey.pem -o identity.txt
+
+# Encrypt with pqfile straight to someone's age recipient
+pqfile encrypt -r age1pq1... secret.txt
+```
+
+`keygen --xwing` and `fingerprint` print the `age1pq1…` form of every X-Wing public key. A `.pqf` file is still pqfile-only; to exchange files with age users, use `.age` files (below). Only post-quantum age keys convert: classic `AGE-SECRET-KEY-1…` X25519 keys and plugin identities are refused. The exported identity file is unencrypted, as age identity files are, so protect it with `age -p` if it needs a passphrase. Hardware-backed keys can't be exported. In the GUI, the Keygen tab's "Import SSH / age key…" button detects age identity files, and the Keys tab has an "Export to age" section. The Python, Node.js and mobile bindings expose the same conversions.
+
+#### `.age` files (`age-files` cargo feature)
+
+The release CLI binaries also read and write standard age files (for a source build, add `--features age-files`, or `age-migrate` for that plus `migrate` below; both are off by default because they add age's own `age` crate and its dependency tree), so you can swap files with anyone using age 1.3+ or rage 0.13+:
+
+```bash
+pqfile age encrypt -r age1pq1... report.pdf          # -> report.pdf.age, readable by age -d
+pqfile age encrypt -a -r pubkey.pem -o msg.age msg   # -a: ASCII armor
+pqfile age decrypt -k privkey.pem report.pdf.age     # -> report.pdf
+```
+
+The age format itself (header, HPKE recipient stanzas, header MAC, payload, armor) is handled entirely by the `age` crate; pqfile only supplies the X-Wing keys. Only post-quantum recipients are supported in both directions: age files encrypted to classic `age1…` X25519 keys or to a passphrase are refused with a clear error (use `age -d` for those, or `pqfile migrate` below to move them to post-quantum keys). Several `-r` flags encrypt to several recipients. Output goes through a temporary file that is deleted if decryption or authentication fails. Without the feature, `pqfile decrypt` recognises an age file and says how to open it.
+
+#### Migrating classic age files to post-quantum (`age-migrate` cargo feature)
+
+age 1.4 recommends re-encrypting files made for classic X25519 keys, since anything recorded today can be decrypted once a large quantum computer exists, but ships no tool for it. `pqfile migrate` does it in place (included in the release CLI binaries):
+
+```bash
+pqfile keygen --xwing --out newkey/
+pqfile migrate -i ~/.config/age/keys.txt -r newkey/pubkey.pem \
+    --check-key newkey/privkey.pem --recursive ~/archive/
+pqfile migrate --passphrase -r age1pq1... --check-key newkey/privkey.pem secrets.age
+pqfile migrate --dry-run -i keys.txt -r age1pq1... --recursive ~/archive/
+```
+
+Each file is decrypted with the old keys (`-i` age identity files, classic or post-quantum, and/or `--passphrase` for scrypt files) and streamed straight into a new age file for the `-r` X-Wing recipients, so the plaintext never touches disk. The new file is written next to the original; with `--check-key` (a private key of one of the recipients) it is decrypted again and its SHA3-256 plaintext digest compared with the original's, and only then does an atomic rename replace the original. Any failure leaves the original untouched. `--no-verify` skips the check when no recipient's private key is at hand; one of the two is required. Armored files stay armored, and on Unix the file mode is kept. Files that already have a post-quantum recipient, and non-age files, are left alone and counted in the summary (`--json` gives one entry per file). **The new file is encrypted only to the `-r` recipients**: anyone else the original was encrypted to loses access unless you list them too. Back up first if the files matter: a migrated file can't be turned back into the old one.
 
 ### Encryption
 
@@ -256,8 +304,9 @@ pqfile encrypt --passphrase --fido2 fido2-enrollment.txt secret.txt
 # ciphertext length hides the exact file size; decryption strips it automatically
 pqfile encrypt -r pubkey.pem --pad secret.txt
 
-# Stealth mode: output carries no magic bytes, version, or key-type field, so it
-# is not identifiable as pqfile ciphertext (single recipient; see FORMAT.md 5.10)
+# Stealth mode: output carries no magic bytes, version, or key-type field, so
+# nothing in it names pqfile (single recipient; see FORMAT.md 5.10). It does not
+# look like random bytes to a statistical test: see SECURITY.md, Metadata protection
 pqfile encrypt -r pubkey.pem --stealth secret.txt
 
 # The two compose: unidentifiable ciphertext with a bucketed length
@@ -276,7 +325,7 @@ Multiple `-r` flags produce a v4 multi-recipient file. Each recipient gets their
 
 An interrupted `encrypt` of a very large file doesn't have to restart from byte zero: `encrypt --resume` (single recipient, real file input/output only) writes a checkpoint sidecar (`<output>.pqfck`) roughly every 64 MiB and continues from it on a later run. The checkpoint holds the session key in the clear - guard it like a private key, and delete it along with the partial output to abandon a resume attempt; it's deleted automatically on success. `decrypt --resume` is the cheaper counterpart: no checkpoint needed, since the existing partial output's own length is enough to know where to continue.
 
-`encrypt --fec` (requires the `fec` build feature) protects against cold-storage bit rot - not tampering, which AEAD authentication already covers regardless of this flag - by writing a Reed-Solomon parity sidecar (`<output>.pqf.fec`) alongside the output, correcting up to roughly 3% random byte corruption per 128-byte block. `decrypt --fec` / `check --fec` repair using that sidecar before the normal authenticated decrypt/check runs; an uncorrectable block is passed through unchanged, so tampering and unrepairable corruption still fail normally. Not supported with stdout/stdin.
+`encrypt --fec` (requires the `fec` build feature) protects against cold-storage bit rot - not tampering, which AEAD authentication already covers regardless of this flag - by writing a Reed-Solomon parity sidecar (`<output>.pqf.fec`, about 8% of the file size) alongside the output, rebuilding up to 64 damaged 256-byte shards in every 256 KiB stripe (for example a 16 KiB bad-sector burst or a truncated tail). `decrypt --fec` / `check --fec` repair using that sidecar before the normal authenticated decrypt/check runs; an uncorrectable block is passed through unchanged, so tampering and unrepairable corruption still fail normally. Not supported with stdout/stdin.
 
 `--audit-log <PATH> --audit-key <SIGNING_KEY> --audit-recipient <PUBKEY>` (requires the `audit` build feature; all three or none) appends a signed, encrypted record of the operation to an append-only audit log: signed with your own ML-DSA/SLH-DSA key so a verifier knows it came from you, encrypted to a separate auditor's public key so only they can read it, and hash-chained so deletion or reordering is detectable without the auditor's private key. Falls back to `audit_log`/`audit_key`/`audit_recipient` in the config file; not supported with `--recursive`. Verify a log with `pqfile audit-verify --auditor-key <AUDITOR_PRIVKEY> --operator-key <YOUR_VERIFYING_KEY> <LOG>`.
 
@@ -586,7 +635,7 @@ pqfile decrypt -k privkey.pem --fec secret.txt.pqf
 pqfile check -k privkey.pem --fec secret.txt.pqf
 ```
 
-AEAD authentication is all-or-nothing: a single flipped bit anywhere in a chunk fails that chunk's tag with no way to recover past it - correct behavior against tampering, but also the failure mode for ordinary bit rot on optical media, aging cloud storage, or a flaky transfer. `--fec` adds classical Reed-Solomon BCH error *correction* (not just detection) over fixed 128-byte blocks of the raw ciphertext bytes, 8 ECC bytes each, correcting up to 4 corrupted bytes anywhere in a block without knowing their positions in advance - the same ratio [Picocrypt](https://github.com/Picocrypt/Picocrypt) uses, tolerating roughly 3% corruption before giving up. Parity lives in a separate sidecar file, never inside the `.pqf` file itself, computed as a post-pass with no awareness of `.pqf` structure at all - which is what lets it protect the header too, and apply uniformly to every format version. A block beyond the correctable bound is left untouched rather than erroring, so genuine tampering (or unrepairable corruption) still fails the normal authentication check exactly as it would without this feature - FEC only ever restores exact original bytes or gets out of the way. Not supported with stdin/stdout, since a real sidecar file is needed on both sides. Requires building with `--features fec` (off by default at the library level; on by default in `pqfile-gui`, since it has no platform restriction and no heavy dependency tree).
+AEAD authentication is all-or-nothing: a single flipped bit anywhere in a chunk fails that chunk's tag with no way to recover past it - correct behavior against tampering, but also the failure mode for ordinary bit rot on optical media, aging cloud storage, or a flaky transfer. `--fec` cuts the raw ciphertext bytes into 256 KiB stripes of 256-byte shards, stores a BLAKE3 checksum for every shard and 64 Reed-Solomon recovery shards per stripe (the par2 approach, via `reed-solomon-simd`). On repair, the checksums find the damaged shards, and any 64 of them per stripe are rebuilt, so a bad sector, a scratch, scattered bit rot or a truncated tail are all repairable. Overhead is about 8%, and generating or checking a sidecar runs at roughly 1 GB/s. Sidecars written by pqfile 4.4 and earlier (the older 128-byte-block format) are still read. Parity lives in a separate sidecar file, never inside the `.pqf` file itself, computed as a post-pass with no awareness of `.pqf` structure at all - which is what lets it protect the header too, and apply uniformly to every format version. A stripe beyond the correctable bound is left untouched rather than erroring, so genuine tampering (or unrepairable corruption) still fails the normal authentication check exactly as it would without this feature - FEC only ever restores exact original bytes or gets out of the way. Not supported with stdin/stdout, since a real sidecar file is needed on both sides. Requires building with `--features fec` (off by default at the library level; on by default in `pqfile-gui`, since it has no platform restriction and no heavy dependency tree).
 
 ### Encrypted audit log (`audit` cargo feature)
 
@@ -683,6 +732,9 @@ key = "/home/me/.keys/privkey.pem"
 audit_log = "/home/me/.pqfile/audit.log"
 audit_key = "/home/me/.keys/sign_privkey.pem"
 audit_recipient = "/home/me/.keys/auditor_pubkey.pem"
+# Refuse classical-only operations (sealed sender, import-key, time-lock); same as --pq-only.
+# A bare boolean, not a quoted string. PQFILE_PQC_REQUIRED=0 overrides it for one run.
+pq_only = true
 
 # Named recipient sets: pass the group name to -r and it expands to every
 # member (mixing pqf1… strings and pubkey.pem/certificate paths freely).
@@ -690,7 +742,7 @@ audit_recipient = "/home/me/.keys/auditor_pubkey.pem"
 team-security = ["pqf1aaa...", "pqf1bbb...", "/home/me/.keys/carol_pubkey.pem"]
 ```
 
-With this in place, `pqfile encrypt notes.txt` and `pqfile decrypt notes.txt.pqf` just work, and `pqfile encrypt -r team-security notes.txt` fans out to every member of the group. Explicit flags always override the config. Pass the global `--no-config` flag to ignore the file entirely (recommended in scripts). A malformed config is a hard error, never silently ignored. Only `key = "value"` pairs, the `[groups]` table (`name = ["value", ...]` string arrays), `#` comments, and `\\`/`\"` escapes are accepted; group expansion is one level deep (a group member that names another group is passed through literally, not expanded further).
+With this in place, `pqfile encrypt notes.txt` and `pqfile decrypt notes.txt.pqf` just work, and `pqfile encrypt -r team-security notes.txt` fans out to every member of the group. Explicit flags always override the config. Pass the global `--no-config` flag to ignore the file entirely (recommended in scripts). A malformed config is a hard error, never silently ignored. Only `key = "value"` pairs (plus the bare boolean `pq_only`), the `[groups]` table (`name = ["value", ...]` string arrays), `#` comments, and `\\`/`\"` escapes are accepted; group expansion is one level deep (a group member that names another group is passed through literally, not expanded further).
 
 ### Shell completions
 
@@ -745,8 +797,8 @@ Errors go to stderr as `{"status":"error","code":N,"message":"..."}`. The numeri
 
 The desktop GUI (`pqfile-desktop`) and web app (`pqfile-gui`) share the same egui code and expose nearly everything the CLI does, each tab with built-in "?" help text:
 
-- **🗝 Keys**: a persistent registry of key pairs with fingerprints and quick-load buttons for the Encrypt/Decrypt tabs, plus collapsible "Change Passphrase" and "Revoke Key" sections (native only), an "Issue / Verify / Revoke Certificate" panel for the CA certificate workflow, and a "Steganographic Key Backup" panel (Bury/Exhume, `stego` cargo feature, on by default) for hiding a file inside a cover image under a passphrase that keys detection itself
-- **🔑 Keygen**: generates ML-KEM-512/768/1024, hybrid X25519+ML-KEM-768, ML-DSA-65, or SLH-DSA-SHAKE-192f signing key pairs, with optional passphrase or hardware-backed (OS credential store) protection, key expiry dates, and OpenSSH ed25519 key import (native only)
+- **🗝 Keys**: a persistent registry of key pairs with fingerprints and quick-load buttons for the Encrypt/Decrypt tabs, plus collapsible "Change Passphrase", "Export to age" (saves an X-Wing key as an age identity file) and "Revoke Key" sections (native only), an "Issue / Verify / Revoke Certificate" panel for the CA certificate workflow, and a "Steganographic Key Backup" panel (Bury/Exhume, `stego` cargo feature, on by default) for hiding a file inside a cover image under a passphrase that keys detection itself
+- **🔑 Keygen**: generates ML-KEM-512/768/1024, X-Wing, hybrid X25519+ML-KEM-768, ML-DSA-65, or SLH-DSA-SHAKE-192f signing key pairs, with optional passphrase or hardware-backed (OS credential store) protection, key expiry dates, and import of age post-quantum identities (same X-Wing key) or OpenSSH ed25519 keys (native only)
 - **🔒 Encrypt**: multi-file batch encryption to one or more recipients; 2+ recipients automatically use the anonymous v8 format (toggle "pad recipient count" for v9); optional zstd compression for single-recipient files; checkboxes for Padme length padding, magic-free stealth mode (single recipient), and a Reed-Solomon error-correction sidecar for cold-storage resilience (`fec` cargo feature, on by default); a folder watcher that auto-encrypts new files (native only); drag-and-drop; a **Passphrase** mode (no key pair required, v10 format) with a Second Factor selector - Keyfile (both builds), FIDO2 hardware token (`pqfile-desktop` only), or Passkey/WebAuthn PRF (web build only, currently disabled pending browser support)
 - **🔓 Decrypt**: loads any v2-v10 `.pqf` file, prompting for a passphrase only when the key requires one; the same **Passphrase** mode and Second Factor selector as Encrypt for v10 files; a "Stealth mode" checkbox for files encrypted without a header; auto-repairs from a `.fec` sidecar next to the loaded file when present (native only); includes **Rekey** (re-wrap a file for a new recipient without decrypting the payload) and **Add Recipient** (append a recipient to an existing v4/v7/v8 multi-recipient file) sub-tabs
 - **✏ Sign** / **🔏 Signcrypt**: sign and verify with ML-DSA-65 or SLH-DSA-SHAKE-192f (algorithm detected from the loaded key, shown inline), plus combined sign-then-encrypt and decrypt-then-verify
@@ -757,7 +809,7 @@ The desktop GUI (`pqfile-desktop`) and web app (`pqfile-gui`) share the same egu
 - **📋 Clipboard**: encrypt/decrypt short text snippets without writing to disk, with an optional auto-clear timer
 - **⚙ Settings**: theme, default output directory, confirm-before-overwrite, clipboard auto-clear, (native, `audit` cargo feature, off by default) an audit-log section - log path, your signing key, the auditor's public key, and an in-memory-only signing-key passphrase - that engages automatically once all three paths are set, and (native, `update-check` cargo feature) an opt-in "Check for updates on startup" toggle plus a "Check for Updates now" button that works regardless of the toggle
 
-Hardware-backed keys, the folder watcher, SSH key import, passphrase change, and revocation are native-only (not available in the WASM build, which cannot access the OS credential store or filesystem watch APIs). The update check is also native-only, but for a different reason: it has no `ureq` target for wasm32, and a web app is always whatever's currently deployed, so a version check makes no sense there anyway.
+Hardware-backed keys, the folder watcher, SSH and age key import, export to age, passphrase change, and revocation are native-only (not available in the WASM build, which cannot access the OS credential store or filesystem watch APIs). The update check is also native-only, but for a different reason: it has no `ureq` target for wasm32, and a web app is always whatever's currently deployed, so a version check makes no sense there anyway.
 
 ---
 
@@ -772,12 +824,18 @@ Built with [PyO3](https://pyo3.rs) / [maturin](https://www.maturin.rs). Publishe
 ```python
 import pqfile
 
-pub_pem, priv_pem = pqfile.keygen()  # or keygen_hybrid(), or keygen(level=512/1024)
+pub_pem, priv_pem = pqfile.keygen()  # or keygen_xwing(), keygen_hybrid(), or keygen(level=512/1024)
 ciphertext = pqfile.encrypt_bytes(pub_pem, b"hello, post-quantum world")
 pqfile.decrypt_bytes(priv_pem, ciphertext)  # b"hello, post-quantum world"
 
 pqfile.encrypt_file(pub_pem, "report.pdf", "report.pdf.pqf")  # streams; flat memory use
+
+# age post-quantum keys are X-Wing keys: import, export and recipient conversion
+pub_pem, priv_pem = pqfile.import_age_identity(open("identity.txt").read())
+recipient = pqfile.age_recipient(pub_pem)  # "age1pq1..."
 ```
+
+All three bindings have the age conversions: `import_age_identity`, `export_age_identity`, `age_recipient` and `age_recipient_to_pem` (camelCase in Node.js).
 
 See [pqfile-python/README.md](pqfile-python/README.md) for the full API and build instructions.
 
@@ -788,7 +846,7 @@ Built with [napi-rs](https://napi.rs). Published on [npm as `@dangel34/pqfile`](
 ```js
 const pqfile = require("@dangel34/pqfile");
 
-const { publicKey, privateKey } = await pqfile.keygen(); // or keygenHybrid(), or keygen(512/1024)
+const { publicKey, privateKey } = await pqfile.keygen(); // or keygenXwing(), keygenHybrid(), or keygen(512/1024)
 const ciphertext = await pqfile.encryptBytes(publicKey, Buffer.from("hello, post-quantum world"));
 await pqfile.decryptBytes(privateKey, ciphertext); // <Buffer ...> "hello, post-quantum world"
 
@@ -904,7 +962,7 @@ The decryptor reads 1568 bytes per entry and truncates to the actual ciphertext 
 
 ### v8: variant-blind anonymous multi-recipient
 
-Like v7 but the per-slot KEM variant field is removed entirely. All entries are a uniform 1616 bytes (1568 KEM ciphertext + 48 wrapped session key). An observer cannot infer the key type from the ciphertext length. This is the format the GUI's Encrypt tab uses automatically once 2 or more recipients are added.
+Like v7 but the per-slot KEM variant field is removed entirely. All entries are a uniform 1616 bytes (1568 KEM ciphertext + 48 wrapped session key). An observer cannot infer the key type from the ciphertext length, though a statistical test on the slot contents can still hint at it (see `docs/SECURITY.md`, Metadata protection). This is the format the GUI's Encrypt tab uses automatically once 2 or more recipients are added.
 
 ```
 Offset   Length    Field
@@ -993,6 +1051,7 @@ Defaults to the League of Entropy mainnet `quicknet` chain. Off by default: pull
 | `768`    | ML-KEM-768              | 1088     | 1184     |
 | `1024`   | ML-KEM-1024             | 1568     | 1568     |
 | `0x0301` | Hybrid X25519+ML-KEM-768| 1120     | 1216     |
+| `0x0302` | X-Wing (ML-KEM-768+X25519) | 1120  | 1216     |
 
 See [docs/FORMAT.md](docs/FORMAT.md) for the byte-level specification (also exercised as executable documentation by `pqfile/tests/vectors.rs`).
 
@@ -1032,6 +1091,16 @@ See [docs/FORMAT.md](docs/FORMAT.md) for the byte-level specification (also exer
 -----BEGIN X25519+ML-KEM-768 ENCRYPTED PRIVATE KEY-- (16-byte salt || 12-byte nonce || 112-byte AES ciphertext)
 ```
 
+### X-Wing (ML-KEM-768 + X25519)
+
+```
+-----BEGIN X-WING PUBLIC KEY-----             (ML-KEM EK 1184 || X25519 pubkey 32 = 1216 bytes)
+-----BEGIN X-WING PRIVATE KEY-----            (32-byte seed; both halves are expanded from it)
+-----BEGIN X-WING ENCRYPTED PRIVATE KEY-----  (16-byte salt || 12-byte nonce || 48-byte AES ciphertext)
+```
+
+X-Wing and the older hybrid both pair ML-KEM-768 with X25519, but their keys are not interchangeable: an X-Wing key cannot be converted to or from an `X25519+ML-KEM-768` key.
+
 ### ML-DSA-65 / SLH-DSA-SHAKE-192f (signing only)
 
 ```
@@ -1045,7 +1114,7 @@ See [docs/FORMAT.md](docs/FORMAT.md) for the byte-level specification (also exer
 
 Signing keys can optionally be passphrase-protected (`pqfile sign-keygen --passphrase`) or hardware-backed (`--hardware --label <LABEL>`), the same as encryption keys. Without either, protect `sign_privkey.pem` with filesystem permissions (written 0600 on Unix by default) or disk encryption.
 
-Passphrase-protected private keys derive their AES-256-GCM wrapping key via Argon2id (m=64 MiB, t=3, p=4, 16-byte random salt). The private key stores only the seed (64 bytes for ML-KEM, 96 bytes for hybrid, 32 bytes for ML-DSA-65, 72 bytes for SLH-DSA); the full key is re-derived on load. Keys encrypted with older p=1 parameters (pre-4.0) can be migrated with `pqfile repassphrase --from-legacy`.
+Passphrase-protected private keys derive their AES-256-GCM wrapping key via Argon2id (m=64 MiB, t=3, p=4, 16-byte random salt). The private key stores only the seed (64 bytes for ML-KEM, 32 bytes for X-Wing, 96 bytes for hybrid, 32 bytes for ML-DSA-65, 72 bytes for SLH-DSA); the full key is re-derived on load. Keys encrypted with older p=1 parameters (pre-4.0) can be migrated with `pqfile repassphrase --from-legacy`.
 
 ### Certificate and revocation list
 
@@ -1072,7 +1141,7 @@ Generated by `pqfile identity-keygen`; consumed only by `pqfile seal`/`pqfile un
 -----BEGIN ML-KEM-768 HARDWARE KEY REFERENCE-----   (version byte || backend ID byte || label, UTF-8)
 ```
 
-A small PEM stub identifying which OS credential store backend holds the actual seed and the label used to look it up. The seed itself never touches disk. One reference tag per key kind (ML-KEM-512/768/1024, hybrid, ML-DSA-65 signing, and SLH-DSA-SHAKE-192f signing).
+A small PEM stub identifying which OS credential store backend holds the actual seed and the label used to look it up. The seed itself never touches disk. One reference tag per key kind (ML-KEM-512/768/1024, X-Wing, hybrid, ML-DSA-65 signing, and SLH-DSA-SHAKE-192f signing).
 
 ### Shamir key share
 
@@ -1105,6 +1174,7 @@ All errors are reported to stderr with a descriptive message; exit code is 1. Th
 | `PassphraseMismatch`   | New passphrase and confirmation do not match                              |
 | `InvalidSignature`     | Signature bytes are malformed                                             |
 | `SignatureVerificationFailed` | Signature (ML-DSA-65 or SLH-DSA) does not match the file           |
+| `SignatureFromOlderVersion` | Signature is from a pqfile version without domain separation; ask the signer to re-sign |
 | `NoMatchingRecipient`  | Multi-recipient file: no recipient entry matched the provided private key |
 | `KeyRevoked`           | Key has an active `.revoked` sidecar and was refused for encryption       |
 | `CompressionNotSupported` | Compressed (v6) file decrypted by a build without the `zstd` feature   |
@@ -1173,6 +1243,7 @@ Key integration tests in `pqfile-cli/tests/roundtrip.rs`:
 | ML-DSA | sign-keygen, sign, verify, tamper detection, JSON output |
 | SLH-DSA | keygen tags/lengths, sign/verify roundtrip, tampering, passphrase, signcrypt, repassphrase, CLI roundtrip |
 | Hybrid | X25519+ML-KEM-768 roundtrip, passphrase, inspect, mismatch error |
+| X-Wing | draft KAT vectors, every format (v3/v4/v8/v9/stealth), passphrase, Shamir, recipient strings, rekey, mixed recipients, compat vector |
 | Multi-recipient | 2-key v4 roundtrip, 3-key v4, mixed variants, wrong key rejected |
 | Doctor | key-file and `.pqf`-file health checks |
 | Truncation / corruption | truncated and bit-flipped ciphertext both correctly rejected |
@@ -1190,10 +1261,11 @@ Every push and pull request also runs `cargo clippy`, `cargo fmt --check`, `carg
 |------------------|---------|-----------------------------------------------------------------|
 | ml-kem           | 0.3     | ML-KEM-512/768/1024 key encapsulation (FIPS 203)               |
 | ml-dsa           | 0.1     | ML-DSA-65 digital signatures (FIPS 204)                        |
-| slh-dsa          | 0.2.0-rc | SLH-DSA-SHAKE-192f hash-based signatures (FIPS 205)           |
+| slh-dsa          | 0.2     | SLH-DSA-SHAKE-192f hash-based signatures (FIPS 205)            |
 | chacha20poly1305 | 0.11    | ChaCha20-Poly1305 authenticated encryption                     |
 | aes-gcm          | 0.11    | AES-256-GCM (passphrase key wrapping, multi-recipient session key wrapping) |
-| x25519-dalek     | 2       | X25519 Diffie-Hellman (hybrid mode)                             |
+| x-wing           | 0.1     | X-Wing hybrid KEM (ML-KEM-768 + X25519)                         |
+| x25519-dalek     | 3       | X25519 Diffie-Hellman (hybrid mode)                             |
 | hkdf             | 0.13    | HKDF-SHA256 key derivation (hybrid mode)                        |
 | sha2             | 0.11    | SHA-256 (HKDF input)                                            |
 | sha3             | 0.12    | SHA3-256 (FIPS 202) for key fingerprints and key commitment     |
@@ -1314,7 +1386,7 @@ iscc pqfile-desktop\packaging\setup.iss
 - **Secret material is zeroized on drop.** The decapsulation key seed, shared secrets, session keys, Shamir shares, and passphrase-derived keys are wrapped in `Zeroizing<T>` from the `zeroize` crate. `x25519-dalek`, `ml-kem`, and `ml-dsa` are compiled with their `zeroize` features enabled. Small, long-lived secrets (session keys, KEM shared secrets, KDF output) additionally live in `mlock`ed (`VirtualLock` on Windows) heap memory via `secret.rs`'s `LockedSecret`, best-effort since unprivileged memory-lock quotas are small by default - a failed lock degrades to plain zeroize-on-drop rather than erroring.
 - **Private key and Shamir share files are written with owner-only permissions (0600) on Unix.** Hardware-backed keys never touch disk at all; the seed lives only in the OS credential store, accessed via its byte-native secret API.
 - **Multi-recipient security.** In v4/v7/v8/v9 formats, the file payload is encrypted with a single random 32-byte session key. Each recipient's copy of that key is wrapped under their KEM shared secret using AES-256-GCM (zero nonce; safe because the KEM shared secret is fresh and unique per encapsulation). A recipient with a non-matching key cannot distinguish a file addressed to them from one addressed to others; v9 additionally hides the true recipient count behind power-of-two padding.
-- **Hybrid mode security.** The combined session key is `HKDF-SHA256(X25519_ss || ML-KEM_ss, info="pqfile-hybrid-v1")`. Security holds if either X25519 or ML-KEM is unbroken, not both.
+- **Hybrid mode security.** X-Wing derives its shared secret as `SHA3-256(ML-KEM_ss || X25519_ss || X25519_ct || X25519_pk || label)`, which has a published proof that it stays secure if either component holds. Decapsulation uses implicit rejection for a non-contributory X25519 share (it returns a random key rather than failing early), so a bad recipient slot looks the same as a wrong key. The older hybrid's session key is `HKDF-SHA256(X25519_ss || ML-KEM_ss, info="pqfile-hybrid-v1")`. In both, security holds if either X25519 or ML-KEM is unbroken, not both.
 - **Signing keys can optionally be passphrase-protected or hardware-backed**, the same as encryption keys. Without either, protect `sign_privkey.pem` with filesystem permissions (0600 by default) or disk encryption. Compromise of the signing key allows forged signatures but does not affect encryption key confidentiality.
 - **The web GUI operates entirely in WebAssembly inside the browser.** No file data or key material is transmitted over the network, in either the CLI, the desktop GUI, or the WASM web build.
 - **Fingerprints are informational.** SHA3-256(pubkey)[0:8] gives 64 bits. Suitable for display and manual comparison; not a cryptographic commitment. Always verify keys through a trusted channel.

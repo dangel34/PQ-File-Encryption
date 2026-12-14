@@ -36,8 +36,28 @@ This document is the authoritative byte-level description of all `.pqf` file for
 | `0x0300` (768) | ML-KEM-768 (FIPS 203) | 1184 bytes | 64 bytes | 1088 bytes |
 | `0x0400` (1024) | ML-KEM-1024 (FIPS 203) | 1568 bytes | 64 bytes | 1568 bytes |
 | `0x0103` (0x0301) | Hybrid X25519 + ML-KEM-768 | 1216 bytes (32 + 1184) | 96 bytes (32 + 64) | 1120 bytes (32 + 1088) |
+| `0x0203` (0x0302) | X-Wing (ML-KEM-768 + X25519) | 1216 bytes (1184 + 32) | 32 bytes | 1120 bytes (1088 + 32) |
 
 The Hybrid variant stores an X25519 ephemeral public key (32 bytes) concatenated with the ML-KEM-768 ciphertext (1088 bytes) as its KEM ciphertext. The shared secret is `HKDF-SHA256(X25519_ss || ML-KEM-768_ss, info = "pqfile-hybrid-v1")`.
+
+The X-Wing variant (added in 4.5) is the KEM of `draft-connolly-cfrg-xwing-kem`, identical to MLKEM768-X25519 in `draft-ietf-hpke-pq`. It is implemented by the RustCrypto `x-wing` crate and checked against the draft's test vectors.
+
+- **Public key:** the ML-KEM-768 encapsulation key followed by the X25519 public key.
+- **Ciphertext:** the ML-KEM-768 ciphertext followed by the ephemeral X25519 public key.
+- **Private key:** a 32-byte seed. Both halves are expanded from it with SHAKE256.
+- **Shared secret:** `SHA3-256(ML-KEM_ss || X25519_ss || X25519_ct || X25519_pk || label)`, where the label is the 6 ASCII bytes `\.//^\`.
+- **Non-contributory shares:** decapsulation rejects an all-zero X25519 share implicitly, by returning a random shared secret. The AEAD then fails exactly as it does for a wrong key.
+
+X-Wing keys can't be converted to or from `0x0301` keys. Readers older than 4.5 reject `0x0302` files with `UnsupportedKem`.
+
+**age encoding.** age's post-quantum keys (C2SP age spec, `mlkem768x25519`) are the same keys in a different text encoding, and `pqfile::age` converts between them (`export-age`, `import-key`, and `age1pq1…` wherever a `pqf1…` recipient string is accepted):
+
+- **Identity:** `AGE-SECRET-KEY-PQ-1…` is the 32-byte X-Wing seed (the `X-WING PRIVATE KEY` body), Bech32-encoded with HRP `AGE-SECRET-KEY-PQ-`, uppercase.
+- **Recipient:** `age1pq1…` is the 1216-byte public key (the `X-WING PUBLIC KEY` body), Bech32-encoded with HRP `age1pq`, lowercase.
+- **Bech32:** the original BIP 173 checksum (constant 1, not Bech32m) with no length limit. A recipient is 1959 characters.
+- **Strictness:** decoding rejects mixed case, a bad checksum, the wrong HRP, the wrong length, and non-canonical padding bits, and validates the public key. Checked against age 0.13's reference pair (`pqfile/tests/data/age_pq_vector.txt`).
+
+`.age` files themselves (the optional `age-files` feature, `pqfile age encrypt` / `age decrypt`) are standard age v1 files, written and read by age's own `age` crate, so their format is the C2SP age spec's and not described here. pqfile restricts them to `mlkem768x25519` recipients.
 
 ---
 
@@ -188,18 +208,29 @@ very large files", for the full design and its accepted risk. `decrypt
 
 `encrypt --fec` protects against cold-storage bit rot, not tampering (which
 AEAD authentication already covers) - a single flipped bit anywhere in a
-chunk otherwise fails that chunk's tag with no way to recover past it. Uses
-classical Reed-Solomon BCH error *correction* over fixed 128-byte blocks
-with 8 ECC bytes each, correcting up to 4 corrupted bytes anywhere in a
-block without knowing their positions in advance (the same ratio Picocrypt
-uses, tolerating roughly 3% corruption before giving up). Parity is
+chunk otherwise fails that chunk's tag with no way to recover past it.
+Sidecar version 2 (written since 4.5) cuts the bytes into 256 KiB stripes
+of 1024 shards of 256 bytes, adds 64 Reed-Solomon recovery shards per
+stripe (`reed-solomon-simd`, an erasure code) and a 4-byte BLAKE3 checksum
+per data and recovery shard. The checksums mark damaged shards as missing,
+and any 64 missing shards per stripe are rebuilt: a 16 KiB burst (a bad
+sector), scattered damage in up to 64 shards, or a truncated tail. A short
+final stripe of k shards gets `max(ceil(k / 16), min(k, 16))` recovery
+shards, so even a small file can lose up to 16 shards. Overhead is about
+7.9%, plus at most 4 KiB for files under 64 KiB.
+The 32-byte sidecar header (magic `PQFE`, version, original length, the
+fixed shard parameters, and a BLAKE3 check over them) is stored three
+times, and only the fixed parameters are accepted; the full layout is in
+`pqfile/src/fec/mod.rs`. Version 1 sidecars (pqfile 4.4 and earlier:
+classical Reed-Solomon, 8 ECC bytes per 128-byte block, up to 4 bad bytes
+per block) are still read and repaired. Parity is
 computed over the raw ciphertext bytes - header included - as a post-pass
 after a normal encrypt completes, with zero awareness of `.pqf` structure;
 it is written to a separate sidecar (`<output>.pqf.fec`), never embedded in
 the `.pqf` file itself, which is what lets it apply uniformly to every
 format version without any format-specific code. `pqfile::fec::FecRepairReader`
-wraps the ciphertext reader and repairs each block transparently before any
-decrypt/check path ever sees it; a block beyond the correctable bound
+wraps the ciphertext reader and repairs each stripe transparently before any
+decrypt/check path ever sees it; a stripe beyond the correctable bound
 passes through unchanged rather than erroring, so a genuine tamper failure
 still fails exactly as it would without FEC at all - see the module's own
 doc comments and `docs/ROADMAP.md`, "Forward-error-correction for
@@ -214,7 +245,8 @@ operator's ML-DSA/SLH-DSA key, then encrypted to a separate auditor's
 ML-KEM public key using the ordinary v3 single-recipient path already
 described in §5.2 - so a log entry is, physically, just a length-prefixed
 `.pqf` payload. The chaining and signing framing (record bytes, a 2-byte
-signature-length field, the signature, then encryption) is `pqfile::audit`'s
+signature-length field, the signature, then encryption; the signature uses the
+context string `pqfile-v1/audit-record`) is `pqfile::audit`'s
 own internal convention, not part of `format.rs`. See the module's doc
 comments and `docs/ROADMAP.md`, "Encrypted audit log", for the full design,
 including why the operator needs a small non-secret `<log>.chainhash`
@@ -401,8 +433,11 @@ Supersedes v7 for `--anonymous-recipients` in pqfile 4.0+. v7 files remain
 readable; new anonymous files are always v8.
 
 The key difference from v7: the per-slot `KEM_VARIANT` field is **removed entirely**.
-Every slot is a uniform 1616 bytes. An observer learns only the recipient count;
-no information about key types is exposed.
+Every slot is a uniform 1616 bytes, so no field or length states a key type. This
+is not the same as hiding key types from statistics: ML-KEM ciphertexts and X25519
+keys are not uniformly distributed, while the padding after a shorter ciphertext is,
+so the slot contents still hint at the key type (see `docs/SECURITY.md`, Metadata
+protection).
 
 ```
 Offset  Len         Field
@@ -467,7 +502,7 @@ Offset  Len         Field
 27+N*E  var         STREAM chunks (chunk_size = 65536)
 ```
 
-Each slot is identical to v8 (1568-byte padded CT + 48-byte wrapped key). Dummy slots contain random bytes in both fields.
+Each slot is identical to v8 (1568-byte padded CT + 48-byte wrapped key). Dummy slots contain random bytes in both fields. Because real KEM ciphertexts are not uniformly distributed, a statistical test can likely tell a dummy slot from a real one, so the true count is hidden from parsers and casual inspection, not from analysis.
 
 **Decryption algorithm:** identical to v8; try every slot, skip AEAD failures silently, return `NoMatchingRecipient` only if all slots fail.
 
@@ -526,7 +561,7 @@ The 32-byte output is used directly as the ChaCha20-Poly1305 session key for the
 
 ### 5.10 Stealth mode - no magic, no version, no KEM variant field
 
-`encrypt_stream_stealth` / `decrypt_stream_stealth` (`pqfile::encrypt` / `pqfile::decrypt`) produce output with **no header at all** in the sense used by every other version above: no `PQFL` magic, no version byte, and no KEM variant field. The point is that the ciphertext is not identifiable as pqfile output (or as any particular key type) to an observer without the private key.
+`encrypt_stream_stealth` / `decrypt_stream_stealth` (`pqfile::encrypt` / `pqfile::decrypt`) produce output with **no header at all** in the sense used by every other version above: no `PQFL` magic, no version byte, and no KEM variant field. The point is that nothing in the output names pqfile or a key type. It does not make the output indistinguishable from random bytes (see Residual leakage below).
 
 ```
 Offset  Len   Field
@@ -542,7 +577,7 @@ Single recipient only. `ct` (the KEM ciphertext length) is not stored anywhere o
 
 **Decrypt-side truncation:** `decrypt_stream_stealth` unconditionally caps its output at the parsed `ORIGINAL_SIZE` (via `pqfile::padding::TruncatingWriter`), unlike the non-stealth decrypt paths where this is left to the caller. There is no legacy caller whose behavior this could change, since the function is new, and it means [Padmé padding](#padding) composes with stealth mode with no extra steps at decrypt time.
 
-**Residual leakage:** the KEM ciphertext (and, in hybrid mode, the X25519 ephemeral public key) and the nonce are computationally indistinguishable from random bytes. `ORIGINAL_SIZE` is not - small files leave high-order zero bytes visible in that field. Pair with `PadmeReader` (encrypt-side, real length still passed to `encrypt_stream_stealth` so `ORIGINAL_SIZE` stays accurate) if the plaintext length is also sensitive.
+**Residual leakage:** the nonce is uniformly random, but the KEM ciphertext is not. ML-KEM's compressed coefficients are measurably biased, and in hybrid and X-Wing mode the X25519 ephemeral public key (the last 32 bytes of `KEM_CT`) always has its top bit clear. A statistical test can therefore recognise a stealth file as a KEM ciphertext, though not as pqfile output in particular. Removing this needs Kemeleon and Elligator2 encodings, a future format change (`docs/ROADMAP.md` item 40). `ORIGINAL_SIZE` is also not random - small files leave high-order zero bytes visible in that field. Pair with `PadmeReader` (encrypt-side, real length still passed to `encrypt_stream_stealth` so `ORIGINAL_SIZE` stays accurate) if the plaintext length is also sensitive.
 
 <a id="padding"></a>
 ### 5.11 Plaintext length padding (Padmé)
@@ -610,14 +645,17 @@ Private and public keys are stored as PEM (RFC 7468) files. The PEM label determ
 | `ML-KEM-768 PUBLIC KEY` | 1184-byte ML-KEM-768 encapsulation key |
 | `ML-KEM-1024 PUBLIC KEY` | 1568-byte ML-KEM-1024 encapsulation key |
 | `X25519+ML-KEM-768 PUBLIC KEY` | 1216-byte hybrid public key (32 + 1184) |
+| `X-WING PUBLIC KEY` | 1216-byte X-Wing public key (1184 + 32) |
 | `ML-KEM-512 PRIVATE KEY` | 64-byte ML-KEM-512 decapsulation seed (plaintext) |
 | `ML-KEM-768 PRIVATE KEY` | 64-byte ML-KEM-768 decapsulation seed (plaintext) |
 | `ML-KEM-1024 PRIVATE KEY` | 64-byte ML-KEM-1024 decapsulation seed (plaintext) |
 | `X25519+ML-KEM-768 PRIVATE KEY` | 96-byte hybrid seed: X25519 scalar (32) || ML-KEM-768 seed (64) |
+| `X-WING PRIVATE KEY` | 32-byte X-Wing seed (plaintext) |
 | `ML-KEM-512 ENCRYPTED PRIVATE KEY` | 108-byte encrypted body (see Section 7) |
 | `ML-KEM-768 ENCRYPTED PRIVATE KEY` | 108-byte encrypted body |
 | `ML-KEM-1024 ENCRYPTED PRIVATE KEY` | 108-byte encrypted body |
 | `X25519+ML-KEM-768 ENCRYPTED PRIVATE KEY` | 140-byte encrypted body (see Section 7) |
+| `X-WING ENCRYPTED PRIVATE KEY` | 76-byte encrypted body (see Section 7) |
 
 ### 6.2 Signing keys
 
@@ -636,6 +674,13 @@ recomputed from the triple on every load via `slh_keygen_internal` (Algorithm 18
 Detached SLH-DSA signatures use the `SLH-DSA-SHAKE-192F SIGNATURE` PEM label
 (35664-byte body).
 
+Every pqfile signature, with either algorithm, passes a FIPS 204/205 context
+string naming its purpose: `pqfile-v1/file-signature` for detached signatures,
+and the strings given in §4.8, §6.4, §6.5 and Section 8 for audit records,
+certificates, revocation lists and signcrypt. Signatures from pqfile versions
+before 4.5 used the empty context and are refused with
+`SignatureFromOlderVersion`.
+
 ### 6.3 Shamir key shares
 
 | PEM Label | Contents |
@@ -644,6 +689,7 @@ Detached SLH-DSA signatures use the `SLH-DSA-SHAKE-192F SIGNATURE` PEM label
 | `ML-KEM-768 KEY SHARE` | Shamir GF(256) share of a 64-byte ML-KEM-768 seed |
 | `ML-KEM-1024 KEY SHARE` | Shamir GF(256) share of a 64-byte ML-KEM-1024 seed |
 | `X25519+ML-KEM-768 KEY SHARE` | Shamir GF(256) share of a 96-byte hybrid seed |
+| `X-WING KEY SHARE` | Shamir GF(256) share of a 32-byte X-Wing seed |
 
 Share body layout (inside each PEM block, current format introduced in v3.2.x):
 
@@ -691,6 +737,8 @@ Offset  Len   Field
 ...     var   SIG (CA signature over everything from MAGIC through SUBJECT_KEY)
 ```
 
+`SIG` uses the FIPS 204/205 context string `pqfile-v1/certificate`, so a signature made for any other purpose (a detached file signature over the same bytes, a revocation list) does not verify as a certificate.
+
 The subject key's PEM tag travels inside the signed body, so a verified certificate
 hands back a ready-to-use, self-describing PEM (`SUBJECT_TAG` + `SUBJECT_KEY`) without
 the caller needing to know the key type in advance - any current or future pqfile
@@ -716,6 +764,8 @@ Offset  Len   Field
 ...     4     SIG_LEN (LE)
 ...     var   SIG (CA signature over everything from MAGIC through the last entry)
 ```
+
+`SIG` uses the context string `pqfile-v1/revocation-list`.
 
 Each entry:
 
@@ -795,7 +845,13 @@ A signcrypted file is a standard v3 `.pqf` file whose plaintext payload is:
 
 The decryptor derives `SIG_LEN` from the PEM tag of the verifying key supplied to `signdecrypt`. Supplying a key of the wrong algorithm causes signature verification to fail.
 
-The signature covers `SHA3-256(original_plaintext)`, not the raw bytes, enabling streaming. The signature is inside the AEAD ciphertext so it cannot be stripped or reordered.
+The signature uses the FIPS 204/205 context string `pqfile-v1/signcrypt` and covers
+
+```
+SHA3-256(recipient public key PEM contents) || SHA3-256(original_plaintext)
+```
+
+The plaintext is hashed rather than signed raw, enabling streaming. The recipient's key hash binds the signature to its recipient, so the payload can't be decrypted and re-encrypted to someone else as if the sender had sent it to them. For the hybrid key the PEM contents are the X25519 key followed by the ML-KEM-768 key; the decryptor rebuilds the same bytes from its private key. The signature is inside the AEAD ciphertext so it cannot be stripped or reordered. Signcrypted files from before pqfile 4.5 (empty context, plaintext hash only) are refused with `SignatureFromOlderVersion`.
 
 `ORIGINAL_SIZE` in the header stores `SIG_LEN + N`.
 

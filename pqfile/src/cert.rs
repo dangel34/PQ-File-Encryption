@@ -24,7 +24,7 @@ use pem::Pem;
 use sha3::{Digest, Sha3_256};
 
 use crate::error::PqfileError;
-use crate::sign;
+use crate::sign::{self, SigDomain};
 
 const CERT_TAG: &str = "PQFILE CERTIFICATE";
 const CERT_MAGIC: &[u8; 4] = b"PQFC";
@@ -149,7 +149,13 @@ pub fn issue_cert(
         subject.tag(),
         subject.contents(),
     );
-    sign_and_frame(body, ca_sk_pem, ca_passphrase, CERT_TAG)
+    sign_and_frame(
+        body,
+        ca_sk_pem,
+        ca_passphrase,
+        CERT_TAG,
+        SigDomain::Certificate,
+    )
 }
 
 /// Verifies `cert_pem`'s signature against the CA verifying key `ca_vk_pem`
@@ -175,6 +181,7 @@ pub fn verify_cert(ca_vk_pem: &str, cert_pem: &str, now: u64) -> Result<Certific
         data,
         body_end,
         "certificate has trailing bytes after signature",
+        SigDomain::Certificate,
     )?;
 
     if !cert.is_valid_at(now) {
@@ -293,7 +300,13 @@ pub fn revoke_cert(
     });
 
     let body = encode_revocation_body(now, &entries);
-    sign_and_frame(body, ca_sk_pem, ca_passphrase, REVOCATION_TAG)
+    sign_and_frame(
+        body,
+        ca_sk_pem,
+        ca_passphrase,
+        REVOCATION_TAG,
+        SigDomain::Revocation,
+    )
 }
 
 /// Verifies `list_pem`'s signature against the CA verifying key `ca_vk_pem`.
@@ -319,6 +332,7 @@ pub fn verify_revocation_list(
         data,
         body_end,
         "revocation list has trailing bytes after signature",
+        SigDomain::Revocation,
     )?;
 
     Ok(RevocationList { issued_at, entries })
@@ -493,16 +507,19 @@ fn take<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], Pqf
     Ok(slice)
 }
 
-/// Signs `body` with `sk_pem`, appends `SIG_LEN(4 LE) || SIG`, and PEM-encodes
-/// the result under `tag`. Shared tail of [`issue_cert`] and [`revoke_cert`],
-/// which otherwise differ only in how `body` itself is built.
+/// Signs `body` with `sk_pem` for `domain`, appends `SIG_LEN(4 LE) || SIG`,
+/// and PEM-encodes the result under `tag`. Shared tail of [`issue_cert`] and
+/// [`revoke_cert`], which otherwise differ only in how `body` itself is built.
+/// The domain keeps a certificate signature from passing as a revocation-list
+/// signature or a detached file signature, and the reverse.
 fn sign_and_frame(
     body: Vec<u8>,
     sk_pem: &str,
     passphrase: Option<&str>,
     tag: &str,
+    domain: SigDomain,
 ) -> Result<String, PqfileError> {
-    let sig = sign::sign_bytes(sk_pem, &body, passphrase)?;
+    let sig = sign::sign_bytes_in(domain, sk_pem, &body, passphrase)?;
     let mut out = body;
     out.extend_from_slice(&(sig.len() as u32).to_le_bytes());
     out.extend_from_slice(&sig);
@@ -518,6 +535,7 @@ fn verify_signed_body<'a>(
     data: &'a [u8],
     body_end: usize,
     trailing_bytes_msg: &str,
+    domain: SigDomain,
 ) -> Result<&'a [u8], PqfileError> {
     let body = &data[..body_end];
     let mut pos = body_end;
@@ -526,7 +544,7 @@ fn verify_signed_body<'a>(
     if pos != data.len() {
         return Err(PqfileError::InvalidPem(trailing_bytes_msg.into()));
     }
-    sign::verify_bytes(vk_pem, body, sig)?;
+    sign::verify_bytes_in(domain, vk_pem, body, sig)?;
     Ok(body)
 }
 
@@ -1046,7 +1064,7 @@ mod tests {
         body.push(REVOCATION_VERSION);
         body.extend_from_slice(&5_000u64.to_le_bytes());
         body.extend_from_slice(&((MAX_REVOCATION_ENTRIES as u32) + 1).to_le_bytes());
-        let sig = sign::sign_bytes(&ca_sk, &body, None).unwrap();
+        let sig = sign::sign_bytes_in(SigDomain::Revocation, &ca_sk, &body, None).unwrap();
         let mut out = body;
         out.extend_from_slice(&(sig.len() as u32).to_le_bytes());
         out.extend_from_slice(&sig);
@@ -1071,5 +1089,40 @@ mod tests {
         let wrong = pem::encode(&Pem::new("WRONG TAG", vec![0u8; 16]));
         let err = verify_revocation_list(&ca_vk, &wrong).unwrap_err();
         assert!(matches!(err, PqfileError::InvalidPem(_)));
+    }
+
+    /// The audit's cross-protocol attack: a CA key that signs a file whose
+    /// contents happen to be a certificate body (`pqfile sign`) must not
+    /// thereby have issued a certificate. Same for revocation lists.
+    #[test]
+    fn file_signature_over_a_cert_body_is_not_a_certificate() {
+        let (ca_vk, ca_sk) = ca();
+        let cert_pem = issued(&ca_sk, "victim");
+        let p = pem::parse(&cert_pem).unwrap();
+        let data = p.contents();
+        let (_, body_end) = parse_fields(data).unwrap();
+        let body = &data[..body_end];
+
+        // The genuine certificate verifies.
+        verify_cert(&ca_vk, &cert_pem, 1_500).unwrap();
+
+        // The CA "just signs a file" holding exactly that body.
+        let file_sig = sign::sign_bytes(&ca_sk, body, None).unwrap();
+        let mut forged = body.to_vec();
+        forged.extend_from_slice(&(file_sig.len() as u32).to_le_bytes());
+        forged.extend_from_slice(&file_sig);
+        let forged_pem = pem::encode(&Pem::new(CERT_TAG, forged));
+        assert!(matches!(
+            verify_cert(&ca_vk, &forged_pem, 1_500),
+            Err(PqfileError::SignatureVerificationFailed)
+        ));
+
+        // A revocation-list signature over the same body doesn't pass either.
+        let rl_sig = sign::sign_bytes_in(SigDomain::Revocation, &ca_sk, body, None).unwrap();
+        let mut forged = body.to_vec();
+        forged.extend_from_slice(&(rl_sig.len() as u32).to_le_bytes());
+        forged.extend_from_slice(&rl_sig);
+        let forged_pem = pem::encode(&Pem::new(CERT_TAG, forged));
+        assert!(verify_cert(&ca_vk, &forged_pem, 1_500).is_err());
     }
 }

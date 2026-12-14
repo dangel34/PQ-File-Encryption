@@ -73,6 +73,16 @@ pub enum PqfileError {
     /// ML-DSA signature is well-formed but does not verify against the data.
     #[error("signature verification failed")]
     SignatureVerificationFailed,
+    /// The signature is a valid signature by this key, but made by a pqfile
+    /// version before signatures were domain-separated (FIPS 204/205 context
+    /// strings). It is not accepted, since such signatures can be replayed
+    /// across purposes (a file signature as a certificate, for example); the
+    /// signer needs to sign again with a current version.
+    #[error(
+        "signature was made by an older pqfile version without domain separation and is \
+         no longer accepted; ask the signer to sign again with a current version"
+    )]
+    SignatureFromOlderVersion,
 
     /// None of the recipient slots in a v4/v7/v8/v9 file matched the supplied private key.
     #[error("no matching recipient found: {slots_tried} slot(s) tried with the given private key")]
@@ -415,6 +425,7 @@ impl PqfileError {
             PqfileError::AuditLogInvalid(_) => 43,
             PqfileError::NoRecipients => 44,
             PqfileError::KdfParallelismLimitExceeded { .. } => 45,
+            PqfileError::SignatureFromOlderVersion => 46,
         }
     }
 }

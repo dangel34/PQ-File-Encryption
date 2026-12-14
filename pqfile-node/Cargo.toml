@@ -16,6 +16,8 @@ crate-type = ["cdylib"]
 pqfile = { path = "../pqfile" }
 napi = { version = "3", default-features = false, features = ["napi4"] }
 napi-derive = "3"
+# Already in the tree via pqfile; used to wipe secrets at the JS boundary.
+zeroize = "1"
 
 [build-dependencies]
 napi-build = "2"

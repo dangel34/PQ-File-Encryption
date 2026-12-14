@@ -1,11 +1,11 @@
 name: Feature Checks
 
 # Compile + test coverage for the workspace's off-by-default cargo features
-# (fido2, kem-libcrux, tlock, stego, audit; fec is also here for pqfile-cli's
+# (fido2, kem-libcrux, tlock, stego, audit, age-files, age-migrate; fec is also here for pqfile-cli's
 # own copy of the feature - see that entry's comment). None of these is
 # exercised by the
 # release pipeline (release.yml only ever builds pqfile-cli with
-# --features update-check, and pqfile-desktop forces on fido2/update-check
+# --features update-check,age-migrate (which implies age-files), and pqfile-desktop forces on fido2/update-check
 # for the GUI - kem-libcrux/tlock/stego are never compiled into any shipped
 # artifact) or by ci.yml's default test-and-lint job, so without this,
 # feature-gated code (an entire additional wire format for tlock, a whole
@@ -66,7 +66,7 @@ jobs:
           - feature: stego
             packages: pqfile pqfile-cli
             needs_linux_deps: false
-          # fec: Reed-Solomon parity sidecar for cold-storage bit rot. On by
+          # fec: Reed-Solomon (erasure) parity sidecar for cold-storage bit rot. On by
           # default in pqfile-gui (covered by ci.yml's test-and-lint job
           # already), but not in pqfile or pqfile-cli - this covers those two
           # plus pqfile-cli's own `tests/fec.rs` integration tests.
@@ -79,20 +79,34 @@ jobs:
           - feature: audit
             packages: pqfile pqfile-cli pqfile-gui
             needs_linux_deps: true
+          # age-files: reads and writes .age files with X-Wing keys through
+          # age's own `age` crate (HPKE, i18n dependency tree). The pqfile
+          # unit tests include a two-way interop check against that crate.
+          # Shipped in the release CLI binaries, but a plain build and the
+          # default CI job leave it off, so this is its only test coverage.
+          - feature: age-files
+            packages: pqfile pqfile-cli
+            needs_linux_deps: false
+          # age-migrate: `pqfile migrate`, re-encrypting classic X25519 and
+          # passphrase age files to X-Wing. Turns on the age crate's
+          # legacy-decrypt code (no new crates). Also in the release binaries.
+          - feature: age-migrate
+            packages: pqfile pqfile-cli
+            needs_linux_deps: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
         with:
           toolchain: stable
           components: clippy
 
       - if: matrix.needs_linux_deps
-        uses: ./.github/actions/install-linux-deps
+        uses: $/.github/actions/install-linux-deps
 
-      - uses: ./.github/actions/cargo-cache
+      - uses: $/.github/actions/cargo-cache
         with:
           key-suffix: feature-${{ matrix.feature }}
           cache-target: "true"

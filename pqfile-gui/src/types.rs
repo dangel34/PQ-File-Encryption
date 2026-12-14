@@ -204,6 +204,7 @@ pub(crate) enum KeygenAlgorithm {
     #[default]
     MlKem768,
     MlKem1024,
+    XWing,
     HybridX25519MlKem768,
     MlDsa65,
     SlhDsa192f,
@@ -215,6 +216,8 @@ impl KeygenAlgorithm {
             Self::MlKem512 => 512,
             Self::MlKem768 | Self::HybridX25519MlKem768 => 768,
             Self::MlKem1024 => 1024,
+            // keygen() dispatches on the KEM variant id, and X-Wing's is 0x0302.
+            Self::XWing => pqfile::format::KEM_VARIANT_XWING,
             Self::MlDsa65 | Self::SlhDsa192f => 0,
         }
     }
@@ -352,17 +355,29 @@ pub(crate) fn parse_expiry_date(date_str: &str) -> jiff::civil::Date {
     date_str.parse().unwrap_or_else(|_| today_date())
 }
 
-/// Detect the KEM variant display name from a public key PEM string.
-pub(crate) fn pem_variant_name(pem_str: &str) -> String {
-    if pem_str.contains("ML-KEM-1024") {
-        "ML-KEM-1024".to_owned()
-    } else if pem_str.contains("X25519+ML-KEM-768") {
-        "Hybrid X25519+ML-KEM-768".to_owned()
-    } else if pem_str.contains("ML-KEM-768") {
-        "ML-KEM-768".to_owned()
-    } else {
-        "Unknown".to_owned()
+/// Display name for a KEM variant id (as stored in `.pqf` headers and keys).
+pub(crate) fn kem_display_name(variant: u16) -> &'static str {
+    match variant {
+        512 => "ML-KEM-512",
+        768 => "ML-KEM-768",
+        1024 => "ML-KEM-1024",
+        0x0301 => "Hybrid X25519+ML-KEM-768",
+        0x0302 => "X-Wing (ML-KEM-768 + X25519)",
+        _ => "unknown",
     }
+}
+
+/// Display name for the key in a public key PEM string, from the library's
+/// own parser rather than substring matching (which used to report ML-KEM-512
+/// keys as "Unknown").
+pub(crate) fn pem_variant_name(pem_str: &str) -> String {
+    if let Ok(k) = pqfile::keys::PqfPublicKey::from_pem(pem_str) {
+        return kem_display_name(k.kem_variant()).to_owned();
+    }
+    if let Ok(k) = pqfile::keys::PqfVerifyingKey::from_pem(pem_str) {
+        return k.algorithm().to_owned();
+    }
+    "Unknown".to_owned()
 }
 
 pub(crate) struct FileInput {
@@ -667,6 +682,7 @@ impl Settings {
         {
             "512" => KeygenAlgorithm::MlKem512,
             "1024" => KeygenAlgorithm::MlKem1024,
+            "xwing" => KeygenAlgorithm::XWing,
             "hybrid768" => KeygenAlgorithm::HybridX25519MlKem768,
             "dsa65" => KeygenAlgorithm::MlDsa65,
             "slh192f" => KeygenAlgorithm::SlhDsa192f,
@@ -730,6 +746,7 @@ impl Settings {
             KeygenAlgorithm::MlKem512 => "512",
             KeygenAlgorithm::MlKem768 => "768",
             KeygenAlgorithm::MlKem1024 => "1024",
+            KeygenAlgorithm::XWing => "xwing",
             KeygenAlgorithm::HybridX25519MlKem768 => "hybrid768",
             KeygenAlgorithm::MlDsa65 => "dsa65",
             KeygenAlgorithm::SlhDsa192f => "slh192f",

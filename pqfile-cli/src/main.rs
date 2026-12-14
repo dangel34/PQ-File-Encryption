@@ -16,12 +16,15 @@ mod hex_lines;
 mod interactive;
 mod io_util;
 mod json_util;
+mod pq_policy;
 mod prompts;
 #[cfg(feature = "update-check")]
 mod update_check;
 #[cfg(feature = "update-check")]
 mod update_check_common;
 
+#[cfg(feature = "age-files")]
+use commands::age::{run_age_decrypt, run_age_encrypt};
 use commands::archive::{run_archive, run_extract};
 #[cfg(feature = "audit")]
 use commands::audit::run_audit_verify;
@@ -33,8 +36,10 @@ use commands::encrypt::{run_encrypt, EncryptOpts};
 use commands::inspect::{inspect, run_calibrate, run_doctor};
 #[cfg(feature = "fido2")]
 use commands::keygen::run_fido2_enroll;
-use commands::keygen::{run_fingerprint, run_import_key, run_keygen};
+use commands::keygen::{run_export_age, run_fingerprint, run_import_key, run_keygen};
 use commands::keys::{run_add_recipient, run_rekey, run_repassphrase, run_revoke, run_rotate};
+#[cfg(feature = "age-migrate")]
+use commands::migrate::{run_migrate, MigrateArgs};
 use commands::sealed_sender::{run_identity_keygen, run_seal, run_unseal};
 use commands::shamir::{run_reconstruct_key, run_split_key};
 use commands::sign::{
@@ -67,13 +72,20 @@ struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     no_config: bool,
 
+    /// Refuse operations that rely on classical-only public-key cryptography:
+    /// sealed sender (X25519), import-key (Ed25519 SSH keys) and time-lock
+    /// (BLS12-381). Also enabled by PQFILE_PQC_REQUIRED=1 or `pq_only = true`
+    /// in the config file; PQFILE_PQC_REQUIRED=0 overrides those two for one run.
+    #[arg(long, global = true, default_value_t = false)]
+    pq_only: bool,
+
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate a new ML-KEM (or hybrid X25519+ML-KEM) key pair.
+    /// Generate a new ML-KEM, X-Wing, or hybrid X25519+ML-KEM key pair.
     Keygen {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
@@ -88,8 +100,14 @@ enum Command {
         #[arg(long, value_name = "LEVEL", default_value_t = 768u16)]
         level: u16,
         /// Generate a Hybrid X25519+ML-KEM-768 key pair for combined classical+PQ security.
-        #[arg(long, default_value_t = false)]
+        /// For new keys prefer --xwing, the standards-track hybrid.
+        #[arg(long, default_value_t = false, conflicts_with = "xwing")]
         hybrid: bool,
+        /// Generate an X-Wing key pair: ML-KEM-768 + X25519 with a combiner that
+        /// binds both shares (draft-connolly-cfrg-xwing-kem; the KEM behind age's
+        /// age1pq1 recipients). Recommended when you want a classical fallback.
+        #[arg(long, default_value_t = false, conflicts_with = "level")]
+        xwing: bool,
         /// Store the private key in the OS credential store (hardware-backed).
         /// The seed never touches disk; only a reference stub is written.
         #[arg(long, default_value_t = false)]
@@ -500,6 +518,68 @@ enum Command {
         /// `--fido2` must prompt for one too when deriving the secret later.
         #[arg(long, default_value_t = false)]
         pin: bool,
+    },
+    /// Read and write `.age` files with X-Wing keys (age 1.3+ post-quantum
+    /// keys).
+    ///
+    /// The files are standard age v1 files, readable and writable by `age` and
+    /// `rage`. Only post-quantum (`mlkem768x25519`, `age1pq1…`) recipients are
+    /// supported; classic X25519 and passphrase age files are refused.
+    #[cfg(feature = "age-files")]
+    Age {
+        #[command(subcommand)]
+        action: AgeCommand,
+    },
+    /// Re-encrypt classic age files (X25519 `age1…` keys or a passphrase) to
+    /// post-quantum X-Wing recipients, in place.
+    ///
+    /// Each file is decrypted with the old keys and streamed into a new age
+    /// file for the -r recipients (the plaintext never touches disk), written
+    /// next to the original. With --check-key, the new file is decrypted again
+    /// and its plaintext compared with the original's before the original is
+    /// replaced; any failure leaves the original untouched. Files that already
+    /// have a post-quantum recipient, and non-age files, are left alone.
+    ///
+    /// The new file is encrypted only to the -r recipients: anyone else the
+    /// original was encrypted to loses access unless listed too.
+    #[cfg(feature = "age-migrate")]
+    Migrate {
+        /// Files to migrate, or directories with --recursive.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// age identity file holding the old keys (classic or post-quantum
+        /// lines, as written by age-keygen). Repeat for several files.
+        #[arg(short = 'i', long = "identity", value_name = "FILE")]
+        identities: Vec<PathBuf>,
+        /// Prompt for the passphrase of passphrase-encrypted (scrypt) files.
+        #[arg(long, default_value_t = false)]
+        passphrase: bool,
+        /// New recipient: an `age1pq1…` or `pqf1…` string, or an X-Wing
+        /// pubkey.pem. Repeat for several recipients.
+        #[arg(
+            short = 'r',
+            long = "recipient",
+            value_name = "RECIPIENT",
+            required = true
+        )]
+        recipients: Vec<String>,
+        /// X-Wing private key of one of the -r recipients. Each new file is
+        /// decrypted with it and checked against the original before the
+        /// original is replaced.
+        #[arg(long, value_name = "PRIVKEY", required_unless_present_any = ["no_verify", "dry_run"])]
+        check_key: Option<PathBuf>,
+        /// Replace originals without decrypting the new files first. Only
+        /// for when no -r recipient's private key is at hand.
+        #[arg(long, default_value_t = false, conflicts_with = "check_key")]
+        no_verify: bool,
+        /// Walk directories given as PATH, trying every regular file in them
+        /// (symlinks are skipped).
+        #[arg(long, default_value_t = false)]
+        recursive: bool,
+        /// Decrypt and re-encrypt each file but write nothing; reports what
+        /// would be migrated.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
     /// Time-locked encryption helpers (drand beacon).
     #[cfg(feature = "tlock")]
@@ -948,11 +1028,20 @@ enum Command {
         qr: bool,
     },
 
-    /// Import an existing key and derive an ML-KEM-768 key pair from it (one-way migration).
+    /// Import an existing key: an age post-quantum identity (the same key, usable
+    /// in both tools) or an SSH key (one-way migration to a new ML-KEM-768 key).
+    ///
+    /// An age identity file (`AGE-SECRET-KEY-PQ-1…`, from `age-keygen -pq`) is
+    /// imported as the identical X-Wing key: files encrypted to its `age1pq1…`
+    /// recipient by pqfile open with either copy. An OpenSSH ed25519 private key
+    /// is instead used to derive a new, unrelated ML-KEM-768 key.
     ImportKey {
-        /// Source key file.  Currently only unencrypted OpenSSH ed25519 private keys
-        /// (`-----BEGIN OPENSSH PRIVATE KEY-----`) are supported.  Passphrase-protected
-        /// SSH keys must be decrypted first (`ssh-keygen -p -f <key> -N ""`).
+        /// Source key file: an age identity file (`AGE-SECRET-KEY-PQ-1…`; classic
+        /// X25519 age keys are not post-quantum and are refused), or an
+        /// unencrypted OpenSSH ed25519 private key
+        /// (`-----BEGIN OPENSSH PRIVATE KEY-----`). Passphrase-protected SSH keys
+        /// must be decrypted first (`ssh-keygen -p -f <key> -N ""`), and
+        /// passphrase-protected age identity files with `age -d`.
         #[arg(long, value_name = "FILE")]
         from: PathBuf,
         /// Output directory for pubkey.pem and privkey.pem.
@@ -964,6 +1053,28 @@ enum Command {
         /// Protect the output private key with a passphrase (prompted interactively).
         #[arg(long, default_value_t = false)]
         passphrase: bool,
+    },
+
+    /// Export an X-Wing private key as an age identity file.
+    ///
+    /// The file is in `age-keygen` format (`AGE-SECRET-KEY-PQ-1…`, with the
+    /// matching `age1pq1…` recipient in a `# public key:` comment) and works with
+    /// `age -d -i` and `rage -d -i`. It is the same key, not a copy derived from
+    /// it. Like every age identity file it is written unencrypted; protect it
+    /// with `age -p` if it needs a passphrase. Hardware-backed keys can't be
+    /// exported.
+    #[command(name = "export-age")]
+    ExportAge {
+        /// X-Wing private key (privkey.pem). Prompts for the passphrase if the key
+        /// is passphrase-protected.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// Where to write the identity file, or `-` for standard output.
+        #[arg(long, short, value_name = "FILE")]
+        output: PathBuf,
+        /// Overwrite the output file if it exists.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 
     /// Issue a certificate: a CA signing key attests to a subject public key's
@@ -1089,6 +1200,49 @@ enum Command {
     },
 }
 
+#[cfg(feature = "age-files")]
+#[derive(Subcommand)]
+enum AgeCommand {
+    /// Encrypt a file to one or more X-Wing keys as a standard `.age` file.
+    Encrypt {
+        /// Recipient: an `age1pq1…` or `pqf1…` string, or an X-Wing pubkey.pem.
+        /// Repeat for several recipients.
+        #[arg(
+            short = 'r',
+            long = "recipient",
+            value_name = "RECIPIENT",
+            required = true
+        )]
+        recipients: Vec<String>,
+        /// File to encrypt, or '-' for stdin.
+        input: String,
+        /// Output path, or '-' for stdout. Defaults to `<input>.age`.
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: Option<String>,
+        /// ASCII-armor the output (`-----BEGIN AGE ENCRYPTED FILE-----`).
+        #[arg(short = 'a', long, default_value_t = false)]
+        armor: bool,
+        /// Overwrite an existing output file.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Decrypt a `.age` file (binary or armored) with an X-Wing private key.
+    Decrypt {
+        /// X-Wing private key (privkey.pem). Prompts for the passphrase if the
+        /// key is passphrase-protected.
+        #[arg(short = 'k', value_name = "PRIVKEY")]
+        key: PathBuf,
+        /// `.age` file to decrypt, or '-' for stdin.
+        input: String,
+        /// Output path, or '-' for stdout. Defaults to stripping `.age`.
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: Option<String>,
+        /// Overwrite an existing output file.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+}
+
 #[cfg(feature = "tlock")]
 #[derive(Subcommand)]
 enum TlockCommand {
@@ -1149,6 +1303,7 @@ fn run_main() {
 fn run(cli: Cli) -> Result<(), PqfileError> {
     let json = cli.json;
     let no_config = cli.no_config;
+    pq_policy::check(cli.pq_only, no_config, &cli.command)?;
     if cli.threads > 0 {
         ThreadPoolBuilder::new()
             .num_threads(cli.threads)
@@ -1162,13 +1317,21 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             passphrase,
             level,
             hybrid,
+            xwing,
             hardware,
             qr,
             label,
             expiry,
-        } => run_keygen(
-            out, force, level, hybrid, passphrase, hardware, label, expiry, qr, json,
-        ),
+        } => {
+            let level = if xwing {
+                pqfile::format::KEM_VARIANT_XWING
+            } else {
+                level
+            };
+            run_keygen(
+                out, force, level, hybrid, passphrase, hardware, label, expiry, qr, json,
+            )
+        }
         Command::Encrypt {
             recipients,
             ca_key,
@@ -1282,43 +1445,47 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             audit_key,
             #[cfg(feature = "audit")]
             audit_recipient,
-        } => run_decrypt(
-            key,
-            passphrase_v10,
-            keyfile,
-            #[cfg(feature = "fido2")]
-            fido2,
-            #[cfg(not(feature = "fido2"))]
-            None,
-            no_config,
-            max_kdf_mem,
-            max_kdf_time,
-            input,
-            output,
-            parallel,
-            force,
-            stealth,
-            #[cfg(feature = "tlock")]
-            tlock,
-            #[cfg(not(feature = "tlock"))]
-            false,
-            #[cfg(feature = "tlock")]
-            tlock_url,
-            #[cfg(not(feature = "tlock"))]
-            None,
-            resume,
-            #[cfg(feature = "fec")]
-            fec,
-            #[cfg(not(feature = "fec"))]
-            false,
-            #[cfg(feature = "audit")]
-            audit_log,
-            #[cfg(feature = "audit")]
-            audit_key,
-            #[cfg(feature = "audit")]
-            audit_recipient,
-            json,
-        ),
+        } => {
+            let hint_input = input.clone();
+            run_decrypt(
+                key,
+                passphrase_v10,
+                keyfile,
+                #[cfg(feature = "fido2")]
+                fido2,
+                #[cfg(not(feature = "fido2"))]
+                None,
+                no_config,
+                max_kdf_mem,
+                max_kdf_time,
+                input,
+                output,
+                parallel,
+                force,
+                stealth,
+                #[cfg(feature = "tlock")]
+                tlock,
+                #[cfg(not(feature = "tlock"))]
+                false,
+                #[cfg(feature = "tlock")]
+                tlock_url,
+                #[cfg(not(feature = "tlock"))]
+                None,
+                resume,
+                #[cfg(feature = "fec")]
+                fec,
+                #[cfg(not(feature = "fec"))]
+                false,
+                #[cfg(feature = "audit")]
+                audit_log,
+                #[cfg(feature = "audit")]
+                audit_key,
+                #[cfg(feature = "audit")]
+                audit_recipient,
+                json,
+            )
+            .map_err(|e| commands::decrypt::age_file_hint(e, &hint_input))
+        }
         Command::Check {
             key,
             input,
@@ -1380,6 +1547,44 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         ),
         #[cfg(feature = "fido2")]
         Command::Fido2Enroll { output, force, pin } => run_fido2_enroll(output, force, pin, json),
+        #[cfg(feature = "age-files")]
+        Command::Age { action } => match action {
+            AgeCommand::Encrypt {
+                recipients,
+                input,
+                output,
+                armor,
+                force,
+            } => run_age_encrypt(recipients, input, output, armor, force, json),
+            AgeCommand::Decrypt {
+                key,
+                input,
+                output,
+                force,
+            } => run_age_decrypt(key, input, output, force, json),
+        },
+        #[cfg(feature = "age-migrate")]
+        Command::Migrate {
+            paths,
+            identities,
+            passphrase,
+            recipients,
+            check_key,
+            no_verify: _,
+            recursive,
+            dry_run,
+        } => run_migrate(
+            MigrateArgs {
+                paths,
+                identities,
+                passphrase,
+                recipients,
+                check_key,
+                recursive,
+                dry_run,
+            },
+            json,
+        ),
         #[cfg(feature = "tlock")]
         Command::Tlock { action } => match action {
             TlockCommand::Round { when, relay } => run_tlock_round(&when, relay, json),
@@ -1556,6 +1761,7 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             force,
             passphrase,
         } => run_import_key(from, out, force, passphrase, json),
+        Command::ExportAge { key, output, force } => run_export_age(key, output, force, json),
         #[cfg(feature = "update-check")]
         Command::CheckUpdate => run_check_update(json),
         Command::Fingerprint { key, qr } => run_fingerprint(&key, qr, json),

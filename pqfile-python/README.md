@@ -50,10 +50,24 @@ pub_pem, priv_pem = pqfile.keygen(passphrase="correct horse battery staple")
 plaintext = pqfile.decrypt_bytes(priv_pem, ciphertext, passphrase="correct horse battery staple")
 ```
 
-Hybrid X25519 + ML-KEM-768 (defense in depth against a future ML-KEM break):
+X-Wing, ML-KEM-768 + X25519 (defense in depth against a future ML-KEM break):
 
 ```python
-pub_pem, priv_pem = pqfile.keygen_hybrid()
+pub_pem, priv_pem = pqfile.keygen_xwing()
+```
+
+`keygen_hybrid()` still makes the older X25519 + ML-KEM-768 hybrid keys. Prefer
+X-Wing for new keys: it is the standards-track construction (the same KEM as
+age's `age1pq1` recipients).
+
+Use and make age post-quantum keys (`age-keygen -pq`). They are X-Wing keys, so
+the conversion keeps the same key:
+
+```python
+pub_pem, priv_pem = pqfile.import_age_identity(open("identity.txt").read())
+identity_file = pqfile.export_age_identity(priv_pem)   # unencrypted, age-keygen format
+recipient = pqfile.age_recipient(pub_pem)              # "age1pq1..."
+ciphertext = pqfile.encrypt_bytes(pqfile.age_recipient_to_pem(recipient), b"hi")
 ```
 
 ## Errors

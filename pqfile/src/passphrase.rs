@@ -222,6 +222,33 @@ pub(crate) fn decrypt_hybrid_seed_legacy(
     decrypt_fixed_secret_legacy(body, passphrase, ENCRYPTED_HYBRID_BODY_LEN)
 }
 
+const XWING_SEED_LEN: usize = crate::format::XWING_SEED_LEN;
+
+/// Layout of the encrypted X-Wing private key PEM body (76 bytes total):
+///   0..16   salt
+///   16..28  AES-GCM nonce
+///   28..76  AES-256-GCM ciphertext (32-byte X-Wing seed + 16-byte tag)
+pub const ENCRYPTED_XWING_BODY_LEN: usize = SALT_LEN + NONCE_LEN + XWING_SEED_LEN + 16;
+
+/// Encrypts a 32-byte X-Wing seed under `passphrase`. Returns the 76-byte
+/// payload stored as the PEM body of an encrypted X-Wing private key.
+pub fn encrypt_xwing_seed(
+    seed: &[u8; XWING_SEED_LEN],
+    passphrase: &str,
+) -> Result<Vec<u8>, PqfileError> {
+    encrypt_fixed_secret(seed, passphrase, ENCRYPTED_XWING_BODY_LEN)
+}
+
+/// Decrypts the 76-byte payload from an encrypted X-Wing private key PEM
+/// body. No legacy-parameter fallback: X-Wing keys postdate the Argon2 p=4
+/// migration, so only current parameters are ever tried.
+pub fn decrypt_xwing_seed(
+    body: &[u8],
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; XWING_SEED_LEN]>, PqfileError> {
+    decrypt_fixed_secret_no_legacy(body, passphrase, ENCRYPTED_XWING_BODY_LEN)
+}
+
 const SIGNING_SEED_LEN: usize = 32;
 
 /// Layout of the encrypted ML-DSA-65 signing key PEM body (76 bytes total):

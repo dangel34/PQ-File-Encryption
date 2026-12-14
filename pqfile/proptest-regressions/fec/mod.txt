@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 04c19c89d575e5a4e75cdc9db61a57a1e560d99fffb8d22e22e93053b0f968ee # shrinks to len = 16385, hits = [(Index(0), Index(0), 1), (Index(0), Index(1349728252), 189), (Index(10299544110010238091), Index(2791309400757449100), 20), (Index(1029096930182205110), Index(516126892314637784), 175)], in_sidecar = [true, false, false, true, false, false, false, true, false, true, true, false, true, true, true, true, true, true, true, false, false, true, true, true, false, true, true, false, true, true, false, true, true, true, true, true, false, true, false, false, false, false, true, false, false, false, true, false, false, true, true, true, true, false, false, true, true, true, true, false, false, true, false, false, false, true, true, false, false, true, true, false, true, false, false, false, true, true, true, true, false, true, true, true, false, true, true, true, true, false, true, true, true, false, true, true, false, false, true, false, true, true, false, false, false, false, true, true, false, true, true, true, true, false, true, false, false, true, false, true]

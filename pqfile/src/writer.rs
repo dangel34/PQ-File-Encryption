@@ -108,9 +108,10 @@ impl<W: Write> PqfWriter<W> {
 
     /// Seals the final partial chunk, flushes the underlying writer, and returns it.
     ///
-    /// Must be called exactly once when all plaintext has been written. Dropping a
-    /// `PqfWriter` without calling `finish` attempts a best-effort seal but silently
-    /// discards any I/O error; prefer `finish` when error handling matters.
+    /// Must be called exactly once when all plaintext has been written. Only
+    /// `finish` writes the final chunk: dropping a `PqfWriter` without calling it
+    /// leaves the output unterminated, and decrypting it fails with
+    /// [`PqfileError::Truncated`] rather than yielding part of the plaintext.
     #[must_use = "the sealed inner writer must be used or the output file will not be finalized"]
     pub fn finish(mut self) -> Result<W, PqfileError> {
         self.seal_final().map_err(PqfileError::Io)?;
@@ -251,29 +252,11 @@ impl<W: Write> Write for PqfWriter<W> {
     }
 }
 
-impl<W: Write> Drop for PqfWriter<W> {
-    fn drop(&mut self) {
-        if self.inner.is_some() && !self.finished {
-            // In debug builds, panic loudly so callers notice they forgot finish().
-            // Guard with !panicking() so a Drop that fires during stack-unwinding
-            // from another panic does not cause a double-panic and process abort.
-            #[cfg(debug_assertions)]
-            if !std::thread::panicking() {
-                panic!(
-                    "PqfWriter dropped without calling finish(); \
-                     I/O errors from the final chunk seal are lost and the output may be corrupt. \
-                     Call finish() to handle errors explicitly."
-                );
-            }
-            // In release builds (or when already unwinding), attempt a best-effort
-            // seal and discard any error.
-            #[cfg(not(debug_assertions))]
-            let _ = self.seal_final();
-            #[cfg(debug_assertions)]
-            let _ = self.seal_final();
-        }
-    }
-}
+// No Drop impl on purpose. Sealing on drop would mark whatever had been
+// written so far as the last chunk, so an early `?` return or a panic halfway
+// through the input would leave a file that decrypts cleanly to only part of
+// the plaintext, defeating the truncation protection. Without a seal, such a
+// file fails with `Truncated`, and a resumable encryption can continue it.
 
 #[cfg(test)]
 mod tests {
@@ -292,6 +275,23 @@ mod tests {
         let mut out = Vec::new();
         decrypt_stream(&priv_pem, &mut ct.as_slice(), &mut out, None).unwrap();
         assert_eq!(out, plaintext);
+    }
+
+    /// A writer dropped without `finish()` (an early `?` return, a panic)
+    /// must not leave a file that decrypts to a prefix of the plaintext.
+    #[test]
+    fn dropped_writer_leaves_a_truncated_file() {
+        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let plaintext = vec![7u8; 3 * 1024 + 100];
+        let mut sink: Vec<u8> = Vec::new();
+        {
+            let mut w = PqfWriter::new(&mut sink, &pub_pem, plaintext.len() as u64, 1024).unwrap();
+            // Two full chunks reach the sink; the rest is still buffered.
+            w.write_all(&plaintext[..2 * 1024 + 10]).unwrap();
+        }
+        let mut out = Vec::new();
+        let err = decrypt_stream(&priv_pem, &mut sink.as_slice(), &mut out, None).unwrap_err();
+        assert!(matches!(err, PqfileError::Truncated), "{err:?}");
     }
 
     #[test]

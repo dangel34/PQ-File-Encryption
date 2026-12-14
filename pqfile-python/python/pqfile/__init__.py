@@ -1,4 +1,4 @@
-"""Quantum-resistant file encryption (ML-KEM, hybrid X25519+ML-KEM-768).
+"""Quantum-resistant file encryption (ML-KEM, X-Wing, hybrid X25519+ML-KEM-768).
 
 Thin, pythonic wrapper around the native `pqfile._pqfile` extension module,
 which in turn binds the `pqfile` Rust crate (the same core used by the
@@ -20,10 +20,15 @@ from typing import Optional, Union
 
 from ._pqfile import (
     PqfileError,
+    age_recipient,
+    age_recipient_to_pem,
     decrypt_bytes,
     encrypt_bytes,
+    export_age_identity,
+    import_age_identity,
     keygen,
     keygen_hybrid,
+    keygen_xwing,
 )
 from ._pqfile import decrypt_file as _decrypt_file
 from ._pqfile import encrypt_file as _encrypt_file
@@ -32,6 +37,11 @@ __all__ = [
     "PqfileError",
     "keygen",
     "keygen_hybrid",
+    "keygen_xwing",
+    "import_age_identity",
+    "export_age_identity",
+    "age_recipient",
+    "age_recipient_to_pem",
     "encrypt_bytes",
     "decrypt_bytes",
     "encrypt_file",

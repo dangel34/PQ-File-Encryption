@@ -214,6 +214,8 @@ fn doctor_key(
         "ML-DSA-65 signing key"
     } else if pem_str.contains("SHAMIR") || pem_str.contains("SHARE") {
         "Shamir share"
+    } else if pem_str.contains("X-WING") {
+        "X-Wing (ML-KEM-768 + X25519)"
     } else if pem_str.contains("X25519+ML-KEM") || pem_str.contains("Hybrid") {
         "Hybrid X25519+ML-KEM-768"
     } else if pem_str.contains("ML-KEM-1024") {
@@ -661,11 +663,5 @@ fn doctor_pqf(info: &inspect::PqfHeaderInfo) -> Vec<DoctorRow> {
 }
 
 fn variant_name(v: u16) -> &'static str {
-    match v {
-        512 => "ML-KEM-512",
-        768 => "ML-KEM-768",
-        1024 => "ML-KEM-1024",
-        0x0301 => "Hybrid X25519+ML-KEM-768",
-        _ => "unknown",
-    }
+    crate::types::kem_display_name(v)
 }

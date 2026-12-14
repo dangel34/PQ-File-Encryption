@@ -366,3 +366,40 @@ fn decrypt_resume_refuses_unrelated_existing_file_without_force() {
     assert!(run_resume(&privkey, &pqf, &out, true));
     assert_eq!(fs::read(&out).unwrap(), plaintext);
 }
+
+/// `--resume` writes in place, so it must not follow a symlink planted at the
+/// output path: that would truncate and overwrite whatever the link targets.
+/// Unix-only because creating symlinks on Windows needs Developer Mode or
+/// admin rights.
+#[cfg(unix)]
+#[test]
+fn decrypt_resume_refuses_symlinked_output() {
+    let tmp = TempDir::new().unwrap();
+    let (privkey, pqf, _) = encrypted_fixture(tmp.path());
+
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"must survive").unwrap();
+    let out = tmp.path().join("recovered.txt");
+    std::os::unix::fs::symlink(&victim, &out).unwrap();
+    assert!(
+        !run_resume(&privkey, &pqf, &out, true),
+        "must refuse even with --force"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"must survive");
+
+    // A dangling link is refused too, rather than creating its target.
+    let missing = tmp.path().join("created-through-link.txt");
+    let out2 = tmp.path().join("recovered2.txt");
+    std::os::unix::fs::symlink(&missing, &out2).unwrap();
+    assert!(!run_resume(&privkey, &pqf, &out2, true));
+    assert!(!missing.exists(), "the link target must not be created");
+}
+
+#[test]
+fn decrypt_resume_refuses_directory_output() {
+    let tmp = TempDir::new().unwrap();
+    let (privkey, pqf, _) = encrypted_fixture(tmp.path());
+    let out = tmp.path().join("a-dir");
+    fs::create_dir(&out).unwrap();
+    assert!(!run_resume(&privkey, &pqf, &out, true));
+}

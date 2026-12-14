@@ -103,6 +103,8 @@ pub(crate) mod kem_backend;
 pub(crate) mod passphrase;
 pub(crate) mod progress;
 pub(crate) mod secret;
+pub(crate) mod secret_pem;
+pub(crate) mod xwing;
 
 /// Atomic file-write helper for callers who write encrypt/decrypt output
 /// directly to a destination path (rather than an in-memory buffer or an
@@ -159,7 +161,12 @@ pub mod keys;
 pub mod shred;
 
 /// Compact Bech32m recipient strings (`pqf1…`): encode/decode public keys without PEM files.
+/// Also accepts age post-quantum recipients (`age1pq1…`).
 pub mod recipient_string;
+
+/// age interoperability: convert X-Wing keys to and from age post-quantum
+/// identities (`AGE-SECRET-KEY-PQ-1…`) and recipients (`age1pq1…`).
+pub mod age;
 
 /// Passphrase upgrade: change or migrate the passphrase on any encrypted private key.
 pub mod repassphrase;

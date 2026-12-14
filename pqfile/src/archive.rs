@@ -167,6 +167,9 @@ pub fn extract_with_options<R: Read>(
                 let _ = out_file.set_times(std::fs::FileTimes::new().set_modified(ts));
             }
         }
+        // Close before touching permissions. (On wasm32 `File` has no Drop
+        // impl, so clippy flags the drop there; it is still needed natively.)
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
         drop(out_file);
         // Restore Unix permissions (no-op on other platforms).
         #[cfg(unix)]

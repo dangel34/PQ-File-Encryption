@@ -68,10 +68,39 @@ fn init_platform_store() -> Result<(), String> {
 
 impl CredentialStoreBackend {
     /// Stores `seed` in the credential store under the key derived from `key_ref`.
+    ///
+    /// Refuses if an entry with this label already exists. Overwriting it
+    /// would destroy the old key's seed, and with it every file encrypted to
+    /// that key, with no way back. Encryption and signing keys share one label
+    /// space, so this also stops a signing key from replacing an encryption
+    /// key. To reuse a label, delete the old entry (service `pqfile`, account
+    /// `pqfile:<label>`) in the OS credential manager first.
     pub fn store_seed(&self, key_ref: &HardwareKeyRef, seed: &[u8]) -> Result<(), PqfileError> {
         ensure_store()?;
         let account = account_name(&key_ref.label);
         let entry = Entry::new("pqfile", &account).map_err(hw_err)?;
+        match entry.get_secret() {
+            Err(KeyringError::NoEntry) => {}
+            Ok(existing) => {
+                // The check reads the old seed; wipe it rather than leave it
+                // in freed memory.
+                drop(Zeroizing::new(existing));
+                return Err(PqfileError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "a hardware key labelled '{}' already exists in the OS credential \
+                         store; replacing it would make every file encrypted to it \
+                         undecryptable. Choose another label. Only if you really mean to \
+                         destroy that key: delete its credential-store entry first \
+                         (service 'pqfile', account '{account}'; Windows Credential \
+                         Manager lists it as '{account}.pqfile')",
+                        key_ref.label
+                    ),
+                )));
+            }
+            // Can't tell whether a key is there: don't risk overwriting one.
+            Err(other) => return Err(hw_err(other)),
+        }
         entry.set_secret(seed).map_err(hw_err)
     }
 

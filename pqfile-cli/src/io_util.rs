@@ -170,56 +170,63 @@ pub(crate) fn read_keyfile(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, P
     Ok(bytes)
 }
 
-/// Writes `contents` to `path` atomically (via [`AtomicOutput`]), restricting
-/// the file to its owner - mode 0600 on Unix, an owner-only ACL on Windows -
-/// *before* any secret bytes land in it, so the restriction travels with the
-/// temp file through the rename and there is never a window where the target
-/// holds key material at the process umask. Private key material written
-/// directly by the CLI (not through the `pqfile` library's own key-writing
-/// functions, which enforce the same restriction) should go through this
-/// helper rather than `std::fs::write` directly.
-pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut out = AtomicOutput::new(path)?;
-    restrict_to_owner(&out.tmp, out.writer.get_ref())?;
-    out.write_all(contents)?;
-    out.commit()
-}
-
-#[cfg(unix)]
-fn restrict_to_owner(_tmp: &Path, file: &std::fs::File) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(windows)]
-fn restrict_to_owner(tmp: &Path, _file: &std::fs::File) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    // Strip all inherited ACEs and leave a single ACE granting full control to
-    // OWNER RIGHTS (well-known SID S-1-3-4, resolves to whoever owns the file):
-    // the closest Windows equivalent of chmod 0600. icacls ships with every
-    // supported Windows version; CREATE_NO_WINDOW stops a console flash.
-    // Mirrors `pqfile`'s internal fsutil helper, which is not public API.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::process::Command::new("icacls")
-        .arg(tmp)
-        .args(["/inheritance:r", "/grant:r", "*S-1-3-4:F"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "icacls exited with {status} while restricting '{}' to owner-only access",
-            tmp.display()
-        )))
+/// Writes private key material (or any other secret) to `path` atomically
+/// with owner-only permissions. Delegates to the library's
+/// [`pqfile::fsutil::write_private_file`], which creates the temporary file
+/// already restricted (mode 0600 at creation on Unix, inside an owner-only
+/// staging directory on Windows). Restricting a file after creating it is
+/// not enough: a handle another local user opened in between keeps working
+/// after the permissions change. Private key material the CLI writes itself
+/// should always go through this helper rather than `std::fs::write`.
+/// Reads a private-key (or Shamir share) PEM file into memory that is wiped
+/// on drop. `std::fs::read_to_string` returns a plain `String`, which leaves
+/// the key's text in freed heap memory. The buffer is sized from the file's
+/// length up front, so reading it never reallocates and leaves no stray copy.
+pub(crate) fn read_secret_pem(path: impl AsRef<Path>) -> io::Result<zeroize::Zeroizing<String>> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(len.saturating_add(1)));
+    f.read_to_end(&mut bytes)?;
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
+        Err(e) => {
+            zeroize::Zeroize::zeroize(&mut e.into_bytes());
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "key file is not valid UTF-8",
+            ))
+        }
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn restrict_to_owner(_tmp: &Path, _file: &std::fs::File) -> io::Result<()> {
-    Ok(())
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    pqfile::fsutil::write_private_file(path, contents)
+}
+
+/// Makes an untrusted string (an archive entry name, say) safe to print to a
+/// terminal. Control characters (C0, DEL, C1) would otherwise reach the
+/// terminal as escape sequences, which can rewrite earlier lines, retitle the
+/// window or, in some terminals, do worse. Bidi overrides and isolates can
+/// make a name display in a different order than it really has. Each is
+/// shown as a visible `\u{..}` escape instead; everything else passes
+/// through unchanged.
+pub(crate) fn terminal_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    fn unsafe_char(c: char) -> bool {
+        c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }
+    if !s.chars().any(unsafe_char) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if unsafe_char(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Buffered writer that writes to a temp file in the same directory as `target`
@@ -254,6 +261,13 @@ impl AtomicOutput {
             target: target.to_path_buf(),
             committed: false,
         })
+    }
+
+    /// The temporary file's path, for reading it back (after a flush)
+    /// before `commit()`.
+    #[cfg_attr(not(feature = "age-migrate"), allow(dead_code))]
+    pub(crate) fn tmp_path(&self) -> &Path {
+        &self.tmp
     }
 
     pub(crate) fn commit(&mut self) -> io::Result<()> {
@@ -397,6 +411,19 @@ pub(crate) fn resolve_pqf_sibling_out_path(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn terminal_safe_escapes_control_and_bidi() {
+        assert_eq!(terminal_safe("plain/name.txt"), "plain/name.txt");
+        assert_eq!(terminal_safe("ünïcode ok"), "ünïcode ok");
+        assert_eq!(
+            terminal_safe("a\x1b]0;pwned\x07b"),
+            r"a\u{1b}]0;pwned\u{7}b"
+        );
+        assert_eq!(terminal_safe("x\ny\u{9b}z\u{7f}"), r"x\u{a}y\u{9b}z\u{7f}");
+        assert_eq!(terminal_safe("evil\u{202E}txt.exe"), r"evil\u{202e}txt.exe");
+    }
+
     use super::*;
 
     // ── write_private_file: atomic, owner-only, replaceable ──────────────────

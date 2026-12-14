@@ -1,0 +1,27 @@
+{
+    "version": "4.4.0",
+    "description": "Post-quantum file encryption (ML-KEM, X-Wing, ML-DSA, SLH-DSA) with age interop",
+    "homepage": "https://github.com/dangel34/PQ-File-Encryption",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/dangel34/PQ-File-Encryption/releases/download/v4.4.0/pqfile-x86_64-pc-windows-msvc.exe#/pqfile.exe",
+            "hash": "a5ae995245949f6a34e7c43eaae2bbb5211b8977236abf544ba5a6748aa73c5b"
+        }
+    },
+    "bin": "pqfile.exe",
+    "checkver": {
+        "github": "https://github.com/dangel34/PQ-File-Encryption"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/dangel34/PQ-File-Encryption/releases/download/v$version/pqfile-x86_64-pc-windows-msvc.exe#/pqfile.exe"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/checksums.txt",
+            "regex": "$sha256\\s+(?:\\./)?$basename"
+        }
+    }
+}

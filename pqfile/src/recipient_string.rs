@@ -5,9 +5,9 @@ use pem::Pem;
 use crate::error::PqfileError;
 use crate::format::{
     EK_LEN_1024, EK_LEN_512, EK_LEN_768, HYBRID_EK_LEN_768, KEM_VARIANT_1024, KEM_VARIANT_512,
-    KEM_VARIANT_768, KEM_VARIANT_HYBRID_768,
+    KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING, XWING_EK_LEN,
 };
-use crate::keygen::{PUB_TAG, PUB_TAG_1024, PUB_TAG_512, PUB_TAG_HYBRID_768};
+use crate::keygen::{PUB_TAG, PUB_TAG_1024, PUB_TAG_512, PUB_TAG_HYBRID_768, PUB_TAG_XWING};
 
 const HRP_STR: &str = "pqf";
 
@@ -56,11 +56,15 @@ pub fn encode_pubkey(pubkey_pem: &str) -> Result<String, PqfileError> {
     bech32::encode::<PqfChecksum>(hrp, &payload).map_err(|e| PqfileError::InvalidPem(e.to_string()))
 }
 
-/// Decodes a `pqf1…` Bech32m string into a PEM public key string.
+/// Decodes a `pqf1…` Bech32m string, or an age post-quantum recipient
+/// (`age1pq1…`, see [`crate::age`]), into a PEM public key string.
 ///
 /// Returns `InvalidPem` if the string has the wrong HRP, is not a valid Bech32m
 /// encoding, carries an unknown KEM variant, or has the wrong key length.
 pub fn decode_pubkey(recipient_str: &str) -> Result<String, PqfileError> {
+    if crate::age::is_age_recipient(recipient_str) {
+        return crate::age::recipient_to_pem(recipient_str);
+    }
     let checked = CheckedHrpstring::new::<PqfChecksum>(recipient_str)
         .map_err(|e| PqfileError::InvalidPem(format!("invalid recipient string: {e}")))?;
 
@@ -100,11 +104,12 @@ pub fn decode_pubkey(recipient_str: &str) -> Result<String, PqfileError> {
     Ok(pem::encode(&Pem::new(tag, key_bytes)))
 }
 
-/// Returns `true` if `s` looks like a pqfile Bech32 recipient string (`pqf1…`).
-/// Does not validate the encoding; use [`decode_pubkey`] for that.
+/// Returns `true` if `s` looks like a recipient string: a pqfile `pqf1…`
+/// string or an age post-quantum `age1pq1…` recipient. Does not validate the
+/// encoding; use [`decode_pubkey`] for that.
 pub fn is_recipient_string(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    lower.starts_with("pqf1")
+    lower.starts_with("pqf1") || crate::age::is_age_recipient(s)
 }
 
 fn variant_for_tag(tag: &str) -> Option<u16> {
@@ -113,6 +118,7 @@ fn variant_for_tag(tag: &str) -> Option<u16> {
         t if t == PUB_TAG => Some(KEM_VARIANT_768),
         t if t == PUB_TAG_1024 => Some(KEM_VARIANT_1024),
         t if t == PUB_TAG_HYBRID_768 => Some(KEM_VARIANT_HYBRID_768),
+        t if t == PUB_TAG_XWING => Some(KEM_VARIANT_XWING),
         _ => None,
     }
 }
@@ -123,6 +129,7 @@ fn expected_ek_len(variant: u16) -> Option<usize> {
         KEM_VARIANT_768 => Some(EK_LEN_768),
         KEM_VARIANT_1024 => Some(EK_LEN_1024),
         KEM_VARIANT_HYBRID_768 => Some(HYBRID_EK_LEN_768),
+        KEM_VARIANT_XWING => Some(XWING_EK_LEN),
         _ => None,
     }
 }
@@ -133,6 +140,7 @@ fn tag_for_variant(variant: u16) -> Option<&'static str> {
         KEM_VARIANT_768 => Some(PUB_TAG),
         KEM_VARIANT_1024 => Some(PUB_TAG_1024),
         KEM_VARIANT_HYBRID_768 => Some(PUB_TAG_HYBRID_768),
+        KEM_VARIANT_XWING => Some(PUB_TAG_XWING),
         _ => None,
     }
 }

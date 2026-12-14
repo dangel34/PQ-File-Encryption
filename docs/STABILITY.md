@@ -19,7 +19,7 @@ following across all **4.x** minor releases:
 - **Additive changes only.** New items may be added to modules at any time. New
   variants may be added to `#[non_exhaustive]` enums without a major version bump.
 
-A **2.0.0** (major) release is required before any breaking change to the stable
+A **5.0.0** (major) release is required before any breaking change to the stable
 surface.
 
 ---
@@ -111,6 +111,20 @@ The `pqfile` library crate uses [Semantic Versioning](https://semver.org/):
 
 The `pqfile` library, `pqfile-cli`, and `pqfile-gui` all share the same version
 sequence (4.x). A major version bump applies to all three simultaneously.
+
+---
+
+## Signature compatibility
+
+Signatures made by pqfile before 4.5 (detached signatures, certificates,
+revocation lists, signcrypted files and audit logs) used an empty FIPS 204/205
+context string. From 4.5 every signature carries a context naming its purpose
+(see `sign::SigDomain`), and old signatures are refused with
+`PqfileError::SignatureFromOlderVersion` rather than accepted. This was a
+deliberate security fix, made while pqfile had few users, and is the one
+exception to the compatibility promises above: the API is unchanged, but
+anything signed before 4.5 has to be signed again. Signing keys themselves are
+unaffected.
 
 ---
 

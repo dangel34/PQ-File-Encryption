@@ -365,7 +365,11 @@ fn write_fec_sidecar_if_requested(
     let sidecar = pqfile::fec::generate_sidecar(&mut f)?;
     let mut fec_path = out_path.as_os_str().to_owned();
     fec_path.push(".fec");
-    std::fs::write(fec_path, sidecar)?;
+    // Atomic like the .pqf itself: a plain write follows a symlink planted at
+    // `<out>.fec` and leaves a torn sidecar if interrupted.
+    let mut out = crate::io_util::AtomicOutput::new(Path::new(&fec_path))?;
+    io::Write::write_all(&mut out, &sidecar)?;
+    out.commit()?;
     Ok(())
 }
 

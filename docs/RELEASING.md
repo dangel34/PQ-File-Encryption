@@ -20,6 +20,19 @@ The language bindings (`pqfile-python` on PyPI, `pqfile-node` on npm as `@dangel
 
 ---
 
+## Before you start - allowed actions
+
+The repository only runs actions on its allow-list (Settings > Actions > General > "Allow select actions"). An action from an owner not on that list fails the whole workflow at startup, and nothing before a release exercises `publish.yml`, so the 4.4.0 publish hit exactly this with `rust-lang/crates-io-auth-action`. Whenever a workflow gains an action from a new owner, add it to the list first, scoped to that one action (`owner/action@*`) rather than the whole owner. A quick check compares the owners in use with the list:
+
+```bash
+grep -rhoE "uses: [A-Za-z0-9_.-]+/[^@ ]+@" .github | sort -u
+gh api repos/dangel34/PQ-File-Encryption/actions/permissions/selected-actions
+```
+
+Local actions (`uses: $/.github/actions/...`) are always allowed.
+
+---
+
 ## Step 1 - Bump versions, commit, and tag
 
 Run the script from the repo root:
@@ -58,7 +71,7 @@ Triggered by the `vX.Y.Z` tag. Runs the following jobs in order:
 4. WASM web app build, archived as `pqfile-web.tar.gz`.
 5. SHA-256 checksums for all artifacts + CycloneDX SBOMs (`sbom-pqfile.cdx.json`, `sbom-pqfile-gui.cdx.json`, `sbom-pqfile-desktop.cdx.json`).
 6. SLSA build provenance attestations for all artifacts (verify with `gh attestation verify <file> --repo dangel34/PQ-File-Encryption`) and a keyless cosign signature over `checksums.txt`.
-7. Creates a **draft** GitHub release with all artifacts attached via the GitHub API.
+7. Creates a **draft** GitHub release with all artifacts attached via the GitHub API. The notes start with "Verifying this release" (the exact `cosign verify-blob`, checksum and `gh attestation verify` commands, from `.github/release-notes-verify.md` with the tag filled in), followed by GitHub's generated notes. Edit that file to change the instructions for future releases.
 8. Deploy job (runs on the self-hosted Raspberry Pi runner after the release is created): downloads the WASM artifact, rsyncs it to `/var/www/pqfile/`, and purges the Cloudflare cache.
 
 Monitor progress in the **Actions** tab on GitHub. Once complete, open the draft release on GitHub (`https://github.com/dangel34/PQ-File-Encryption/releases`), review the auto-generated notes, and click **Publish release**. The deploy job runs automatically and requires no manual action.
@@ -69,6 +82,8 @@ Monitor progress in the **Actions** tab on GitHub. Once complete, open the draft
 
 - Verify the GitHub Release page shows the correct assets and tag (including `sbom-*.cdx.json`, `.deb`, `.rpm`, `.AppImage`, `.dmg`).
 - Verify `checksums.txt` lists all expected files and SHA-256 hashes are correct.
+- Run the "Verifying this release" commands from the release body against one downloaded file, exactly as written, to confirm the instructions work for that tag.
+- Update the package manifests: `python scripts/update_packaging.py vX.Y.Z`, then copy the changed files to the Homebrew tap, Scoop bucket, winget-pkgs fork and AUR repository (`packaging/README.md`).
 - Smoke-test the downloaded binary: generate a key pair, encrypt a file, decrypt it.
 - The Linux `.deb`/`.rpm`/AppImage and macOS DMG are new as of the packaging automation added after 4.3.0 - the first release that builds them is worth a closer look than usual: install the `.deb`/`.rpm` in a clean container/VM, mount the DMG and launch the `.app` (right-click → Open on macOS), and extract-and-run the AppImage, since none of this has been exercised by a real release yet.
 

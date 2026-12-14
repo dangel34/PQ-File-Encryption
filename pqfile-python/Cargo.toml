@@ -15,6 +15,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pqfile = { path = "../pqfile" }
+# Already in the tree via pqfile; used to wipe secrets at the Python boundary.
+zeroize = "1"
 
 [dependencies.pyo3]
 # 0.24 caps out at Python 3.13; 0.25+ added 3.14 support.

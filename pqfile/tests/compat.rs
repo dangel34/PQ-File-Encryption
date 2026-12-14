@@ -62,6 +62,19 @@ fn compat_v3_hybrid() {
     );
 }
 
+/// X-Wing (KEM variant 0x0302) with a passphrase-protected private key:
+/// pins the X-Wing ciphertext layout, the `X-WING ENCRYPTED PRIVATE KEY`
+/// body, and the combiner output against future changes.
+#[test]
+fn compat_v3_xwing() {
+    let ct = read("v3_xwing.pqf");
+    let priv_pem = String::from_utf8(read("v3_xwing.priv.pem")).unwrap();
+    assert!(priv_pem.contains("X-WING ENCRYPTED PRIVATE KEY"));
+    let mut out = Vec::new();
+    decrypt_stream(&priv_pem, &mut ct.as_slice(), &mut out, Some(PASSPHRASE)).unwrap();
+    assert_eq!(out, plaintext());
+}
+
 #[test]
 fn compat_v4_multi_recipient1() {
     assert_eq!(

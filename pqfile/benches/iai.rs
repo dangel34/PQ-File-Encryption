@@ -1,7 +1,8 @@
 //! Deterministic instruction-count benchmarks (Valgrind/Callgrind), gated in CI at
 //! +/-5% via `RegressionConfig`. Complements the wall-clock `crypto` criterion bench,
 //! which stays for human-readable local numbers. See docs/ROADMAP.md "Deterministic
-//! benchmark gate" for why this crate and this split.
+//! benchmark gate" for why this crate and this split. Uses gungraun, the
+//! renamed continuation of iai-callgrind.
 //!
 //! Argon2id is deliberately excluded: it's a memory-hard KDF, and under Valgrind's
 //! ~20x slowdown it would dominate the CI time budget for no useful signal.
@@ -9,7 +10,7 @@
 use std::hint::black_box;
 use std::io::Cursor;
 
-use iai_callgrind::{
+use gungraun::{
     library_benchmark, library_benchmark_group, main, Callgrind, EventKind, LibraryBenchmarkConfig,
 };
 use pqfile::{decrypt, encrypt, inspect, keygen, shamir, PqfHeaderInfo};

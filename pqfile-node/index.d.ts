@@ -9,6 +9,15 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+/** Returns the age recipient (`age1pq1…`) for an X-Wing public key PEM. */
+export declare function ageRecipient(publicKey: string): string
+
+/**
+ * Converts an age recipient (`age1pq1…`) into an X-Wing public key PEM,
+ * usable with `encryptBytes` / `encryptFile`.
+ */
+export declare function ageRecipientToPem(recipient: string): string
+
 /**
  * Decrypts a `.pqf`-format buffer produced by [`encrypt_bytes`] (or the
  * pqfile CLI/GUI) using the matching private key.
@@ -34,6 +43,20 @@ export declare function encryptBytes(pubkeyPem: string, plaintext: Buffer): Prom
 export declare function encryptFile(pubkeyPem: string, inputPath: string, outputPath: string): Promise<void>
 
 /**
+ * Exports an X-Wing private key PEM as an age identity file (the
+ * `age-keygen` format, usable with `age -d -i`). The result is an
+ * unencrypted secret. `passphrase` unlocks a passphrase-protected key.
+ */
+export declare function exportAgeIdentity(privateKey: string, passphrase?: string | undefined | null): Promise<string>
+
+/**
+ * Imports an age post-quantum identity (`AGE-SECRET-KEY-PQ-1…`, or the
+ * contents of an age identity file) as the identical X-Wing key pair. With
+ * `passphrase`, the private key PEM is passphrase-protected.
+ */
+export declare function importAgeIdentity(identity: string, passphrase?: string | undefined | null): Promise<KeyPair>
+
+/**
  * Generates an ML-KEM key pair. `level` must be 512, 768, or 1024 (default 768).
  * If `passphrase` is given, the private key PEM is Argon2id + AES-256-GCM encrypted.
  */
@@ -41,6 +64,12 @@ export declare function keygen(level?: number | undefined | null, passphrase?: s
 
 /** Generates a hybrid X25519 + ML-KEM-768 key pair. */
 export declare function keygenHybrid(passphrase?: string | undefined | null): Promise<KeyPair>
+
+/**
+ * Generates an X-Wing (ML-KEM-768 + X25519) key pair. Prefer this over
+ * `keygenHybrid` for new keys that want a classical fallback.
+ */
+export declare function keygenXwing(passphrase?: string | undefined | null): Promise<KeyPair>
 
 /** A generated ML-KEM (or hybrid X25519+ML-KEM) key pair, PEM-encoded. */
 export interface KeyPair {

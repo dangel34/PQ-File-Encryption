@@ -16,7 +16,7 @@ rules:
     ignore:
       - publish.yml
   adhoc-packages:
-    # publish-node.yml's "Update npm" step (`npm install -g npm@12.0.1`)
+    # publish-node.yml's "Update npm" step (`npm install -g npm@12.2.3`)
     # upgrades the package manager binary itself, which by definition has no
     # lockfile to be pinned against - the upgrade only exists because npm
     # Trusted Publishing needs >= 11.5.1 and actions/setup-node's bundled

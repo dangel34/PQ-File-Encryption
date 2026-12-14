@@ -7,14 +7,15 @@ use zeroize::Zeroizing;
 
 use crate::error::PqfileError;
 use crate::format::{
-    HYBRID_SEED_LEN_768, KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768,
+    HYBRID_SEED_LEN_768, KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768,
+    KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING, XWING_SEED_LEN,
 };
 use crate::hardware;
 use crate::kem_backend::{ActiveKemBackend, KemBackend, KemSize};
 use crate::keygen::{
-    PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768, PRIV_TAG,
-    PRIV_TAG_1024, PRIV_TAG_512, PRIV_TAG_HYBRID_768, PUB_TAG, PUB_TAG_1024, PUB_TAG_512,
-    PUB_TAG_HYBRID_768,
+    PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768, PRIV_ENC_TAG_XWING,
+    PRIV_TAG, PRIV_TAG_1024, PRIV_TAG_512, PRIV_TAG_HYBRID_768, PRIV_TAG_XWING, PUB_TAG,
+    PUB_TAG_1024, PUB_TAG_512, PUB_TAG_HYBRID_768, PUB_TAG_XWING,
 };
 use crate::passphrase;
 
@@ -26,6 +27,8 @@ pub const SHARE_TAG: &str = "ML-KEM-768 KEY SHARE";
 pub const SHARE_TAG_1024: &str = "ML-KEM-1024 KEY SHARE";
 /// PEM tag for a hybrid X25519+ML-KEM-768 Shamir key share.
 pub const SHARE_TAG_HYBRID_768: &str = "X25519+ML-KEM-768 KEY SHARE";
+/// PEM tag for an X-Wing key share.
+pub const SHARE_TAG_XWING: &str = "X-WING KEY SHARE";
 
 // Share body layout (version 1, introduced in pqfile v3.2.x):
 //   version:     u8          = 1
@@ -198,7 +201,8 @@ fn extract_seed(
     privkey_pem: &str,
     passphrase: Option<&str>,
 ) -> Result<(u16, Zeroizing<Vec<u8>>), PqfileError> {
-    let parsed = pem::parse(privkey_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let parsed = crate::secret_pem::parse(privkey_pem)
+        .map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
 
     // Hardware key stubs: load the seed from the OS credential store.
     if hardware::is_hardware_tag(parsed.tag()) {
@@ -208,6 +212,7 @@ fn extract_seed(
             t if t == hardware::HW_TAG_768 => KEM_VARIANT_768,
             t if t == hardware::HW_TAG_1024 => KEM_VARIANT_1024,
             t if t == hardware::HW_TAG_HYBRID_768 => KEM_VARIANT_HYBRID_768,
+            t if t == hardware::HW_TAG_XWING => KEM_VARIANT_XWING,
             tag => {
                 return Err(PqfileError::InvalidPem(format!(
                     "hardware signing keys cannot be split; unexpected tag: {tag}"
@@ -244,6 +249,21 @@ fn extract_seed(
                 Zeroizing::new(parsed.contents().to_vec())
             };
             (KEM_VARIANT_HYBRID_768, seed)
+        }
+        t @ (PRIV_TAG_XWING | PRIV_ENC_TAG_XWING) => {
+            let seed = if t == PRIV_ENC_TAG_XWING {
+                let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
+                Zeroizing::new(passphrase::decrypt_xwing_seed(parsed.contents(), pp)?.to_vec())
+            } else {
+                if parsed.contents().len() != XWING_SEED_LEN {
+                    return Err(PqfileError::InvalidKeyLength {
+                        expected: XWING_SEED_LEN,
+                        got: parsed.contents().len(),
+                    });
+                }
+                Zeroizing::new(parsed.contents().to_vec())
+            };
+            (KEM_VARIANT_XWING, seed)
         }
         tag => {
             return Err(PqfileError::InvalidPem(format!(
@@ -314,6 +334,7 @@ fn pubkey_bytes(kem_variant: u16, seed: &[u8]) -> Result<Vec<u8>, PqfileError> {
             out.extend_from_slice(&ml_ek);
             Ok(out)
         }
+        KEM_VARIANT_XWING => crate::xwing::ek_bytes_from_seed(seed),
         v => Err(PqfileError::UnsupportedKem(v)),
     }
 }
@@ -326,11 +347,12 @@ fn seed_to_pems(kem_variant: u16, seed: &[u8]) -> Result<(String, String), Pqfil
         KEM_VARIANT_768 => (PUB_TAG, PRIV_TAG),
         KEM_VARIANT_1024 => (PUB_TAG_1024, PRIV_TAG_1024),
         KEM_VARIANT_HYBRID_768 => (PUB_TAG_HYBRID_768, PRIV_TAG_HYBRID_768),
+        KEM_VARIANT_XWING => (PUB_TAG_XWING, PRIV_TAG_XWING),
         v => return Err(PqfileError::UnsupportedKem(v)),
     };
     Ok((
         pem::encode(&Pem::new(pub_tag, pub_bytes)),
-        pem::encode(&Pem::new(priv_tag, seed.to_vec())),
+        crate::secret_pem::encode(priv_tag, seed),
     ))
 }
 
@@ -342,6 +364,7 @@ fn share_tag(kem_variant: u16) -> Result<&'static str, PqfileError> {
         KEM_VARIANT_768 => Ok(SHARE_TAG),
         KEM_VARIANT_1024 => Ok(SHARE_TAG_1024),
         KEM_VARIANT_HYBRID_768 => Ok(SHARE_TAG_HYBRID_768),
+        KEM_VARIANT_XWING => Ok(SHARE_TAG_XWING),
         v => Err(PqfileError::UnsupportedKem(v)),
     }
 }
@@ -355,7 +378,9 @@ fn encode_share_pem(
     y: &[u8],
 ) -> Result<String, PqfileError> {
     let tag = share_tag(kem_variant)?;
-    let mut body = Vec::with_capacity(SHARE_HEADER_LEN + y.len());
+    // The share bytes `y` are secret: build the body in a zeroizing buffer
+    // sized up front so it never reallocates.
+    let mut body = Zeroizing::new(Vec::with_capacity(SHARE_HEADER_LEN + y.len()));
     body.push(1u8);
     body.push((kem_variant >> 8) as u8);
     body.push((kem_variant & 0xFF) as u8);
@@ -364,7 +389,7 @@ fn encode_share_pem(
     body.push(x);
     body.extend_from_slice(fp16);
     body.extend_from_slice(y);
-    Ok(pem::encode(&Pem::new(tag, body)))
+    Ok(crate::secret_pem::encode(tag, &body))
 }
 
 struct DecodedShare {
@@ -395,12 +420,14 @@ fn seed_len_for_variant(kem_variant: u16) -> Option<usize> {
     match kem_variant {
         KEM_VARIANT_512 | KEM_VARIANT_768 | KEM_VARIANT_1024 => Some(64),
         KEM_VARIANT_HYBRID_768 => Some(HYBRID_SEED_LEN_768),
+        KEM_VARIANT_XWING => Some(XWING_SEED_LEN),
         _ => None,
     }
 }
 
 fn decode_share_pem(pem_str: &str) -> Result<DecodedShare, PqfileError> {
-    let parsed = pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
+    let parsed =
+        crate::secret_pem::parse(pem_str).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
     let body = parsed.contents();
     if body.len() < SHARE_HEADER_LEN + 1 {
         return Err(PqfileError::InvalidPem("share body too short".into()));

@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 /// and PIN rather than an already-derived secret.
 enum DecryptTarget {
     PrivateKey {
-        priv_pem: String,
+        priv_pem: Zeroizing<String>,
         unlock_passphrase: Option<Zeroizing<String>>,
     },
     Passphrase {
@@ -48,7 +48,7 @@ enum DecryptTarget {
 /// to bytes, ready to reuse across every file in the batch.
 enum ResolvedDecryptTarget {
     PrivateKey {
-        priv_pem: String,
+        priv_pem: Zeroizing<String>,
         unlock_passphrase: Option<Zeroizing<String>>,
     },
     Passphrase {
@@ -232,6 +232,8 @@ fn decrypt_entry(
 /// without turning a file that really did decrypt successfully into a
 /// reported failure. A warning alongside an already-`Err` status is
 /// dropped: the decrypt/save failure is the more important thing to report.
+/// Native-only: its one caller is the native batch-decrypt thread.
+#[cfg(not(target_arch = "wasm32"))]
 fn append_audit_warning(status: OpStatus, warning: Option<String>) -> OpStatus {
     match (status, warning) {
         (OpStatus::Ok(msg), Some(w)) => OpStatus::Ok(format!("{msg} (audit log warning: {w})")),
@@ -515,7 +517,7 @@ impl PqfileApp {
                 let priv_pem = self
                     .decrypt_privkey
                     .as_str()
-                    .map(str::to_owned)
+                    .map(|s| Zeroizing::new(s.to_owned()))
                     .ok_or_else(|| "Load a private key first.".to_owned())?;
                 let unlock_passphrase = if self.decrypt_passphrase.is_empty() {
                     None

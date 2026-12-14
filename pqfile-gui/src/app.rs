@@ -37,6 +37,10 @@ pub(crate) struct QrModal {
     pub(crate) data: String,
 }
 
+/// A finished web drag-and-drop read: target tab, file name, contents.
+#[cfg(target_arch = "wasm32")]
+type DroppedFileRead = (Tab, String, Vec<u8>);
+
 pub struct PqfileApp {
     pub(crate) tab: Tab,
     pub(crate) show_about: bool,
@@ -154,7 +158,7 @@ pub struct PqfileApp {
     /// the eagerly-populated bytes native gets from `file.bytes()`), drained
     /// and routed by `handle_dropped_files` on the next frame.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) dropped_files_pending: Arc<Mutex<Vec<(Tab, String, Vec<u8>)>>>,
+    pub(crate) dropped_files_pending: Arc<Mutex<Vec<DroppedFileRead>>>,
 
     pub(crate) decrypt_privkey: FileInput,
     pub(crate) decrypt_files: Vec<MultiFileEntry>,
@@ -269,6 +273,16 @@ pub struct PqfileApp {
     pub(crate) repassphrase_from_legacy: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) repassphrase_status: OpStatus,
+
+    // Export to age (Keys tab, native only like the sections above).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) age_export_key: FileInput,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) age_export_passphrase: Zeroizing<String>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) age_export_passphrase_visible: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) age_export_status: OpStatus,
 
     pub(crate) revoke_pubkey: FileInput,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -604,6 +618,10 @@ impl Default for PqfileApp {
             repassphrase_new_passphrase_visible: false,
             repassphrase_from_legacy: bool::default(),
             repassphrase_status: OpStatus::None,
+            age_export_key: FileInput::default(),
+            age_export_passphrase: Zeroizing::new(String::new()),
+            age_export_passphrase_visible: false,
+            age_export_status: OpStatus::None,
             revoke_pubkey: FileInput::default(),
             revoke_reason: String::new(),
             revoke_status: OpStatus::None,

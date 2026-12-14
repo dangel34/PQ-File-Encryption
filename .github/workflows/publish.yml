@@ -26,9 +26,9 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (pinned for 1.100.0) # zizmor: ignore[ref-version-mismatch]
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (pinned for 1.100.1) # zizmor: ignore[ref-version-mismatch]
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       # Idempotency guard: check crates.io REST API (not the sparse index, which lags).
       # Skips publishing any crate that is already present, so re-running the workflow
@@ -68,7 +68,7 @@ jobs:
 
       - name: Install cargo-semver-checks
         if: steps.check.outputs.pqfile_published == 'false'
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-semver-checks
 

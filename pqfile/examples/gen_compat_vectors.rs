@@ -16,7 +16,7 @@ use pqfile::encrypt::{
     encrypt_stream_passphrase_with_params, encrypt_stream_stealth,
 };
 use pqfile::format::CHUNK_SIZE;
-use pqfile::keygen::{keygen_bytes, keygen_bytes_hybrid_768};
+use pqfile::keygen::{keygen_bytes, keygen_bytes_hybrid_768, keygen_bytes_xwing};
 use pqfile::padding::{padme_length, PadmeReader};
 
 const OUT_DIR: &str = "pqfile/tests/compat";
@@ -107,6 +107,22 @@ fn main() {
         .unwrap();
         write(dir, "v3_hybrid.pqf", &ct);
         write(dir, "v3_hybrid.priv.pem", priv_pem.as_bytes());
+    }
+
+    // v3 - X-Wing (ML-KEM-768 + X25519), passphrase-protected private key
+    {
+        let (pub_pem, priv_pem) = keygen_bytes_xwing(Some(PASSPHRASE)).unwrap();
+        let mut ct = Vec::new();
+        encrypt_stream(
+            &pub_pem,
+            PLAINTEXT.len() as u64,
+            CHUNK_SIZE,
+            &mut { PLAINTEXT },
+            &mut ct,
+        )
+        .unwrap();
+        write(dir, "v3_xwing.pqf", &ct);
+        write(dir, "v3_xwing.priv.pem", priv_pem.as_bytes());
     }
 
     // v4 - multi-recipient (2 keys), ML-KEM-768
