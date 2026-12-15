@@ -296,12 +296,19 @@ fn inspect_shows_header_fields() {
     // v3 layout with the authenticated-header bit (0x80) set.
     assert!(stdout.contains("0x83"), "missing version");
     assert!(
-        stdout.contains("Auth. header:       yes"),
+        stdout.contains("Auth. header:        yes"),
         "missing auth flag"
     );
+    assert!(stdout.contains("ML-KEM-768"), "missing KEM name");
     assert!(stdout.contains("768"), "missing KEM variant");
-    assert!(stdout.contains("Original file size"), "missing size field");
-    assert!(stdout.contains("20 bytes"), "wrong original size");
+    assert!(
+        stdout.contains("Original size:       20 bytes"),
+        "missing or wrong original size"
+    );
+    assert!(
+        stdout.contains("Header validity:     OK"),
+        "missing header check"
+    );
 }
 
 #[test]
@@ -2184,9 +2191,16 @@ fn doctor_pqf_file() {
     let v: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("doctor output must be valid JSON");
     assert_eq!(v["status"], "ok");
-    assert_eq!(v["type"], "pqf_ciphertext");
-    assert_eq!(v["header_valid"], "true");
     assert!(v["version"].is_string());
+
+    // `doctor <file.pqf>` runs the `inspect` code path: identical output.
+    let inspect_out = std::process::Command::new(bin())
+        .args(["--json", "inspect", pqf.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success());
+    assert_eq!(output.stdout, inspect_out.stdout);
+    assert_eq!(v["magic"], "PQFL");
 }
 
 // ── pqfile check ──────────────────────────────────────────────────────────────
@@ -2751,6 +2765,238 @@ fn rotate_reports_failure_for_unsupported_pqf_files_but_still_rotates_the_rest()
         .unwrap();
     assert!(status.success(), "the rekeyable file must still be rotated");
     assert_eq!(fs::read(&out).unwrap(), plain);
+}
+
+// ── rekey --recursive (replaces rotate) ─────────────────────────────────
+
+/// Sets up `old/` and `new/` key pairs plus a tree with two rekeyable .pqf
+/// files, one non-rekeyable multi-recipient .pqf, and one non-.pqf file.
+/// Returns (old privkey, new pubkey, new privkey, [(pqf path, plaintext)]).
+#[allow(clippy::type_complexity)]
+fn rekey_tree_fixture(
+    dir: &std::path::Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Vec<(std::path::PathBuf, &'static [u8])>,
+) {
+    let old = dir.join("old");
+    let new = dir.join("new");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&new).unwrap();
+    let (pub_old, priv_old) = keygen_in(&old);
+    let (pub_new, priv_new) = keygen_in(&new);
+    let tree = dir.join("tree");
+    let sub = tree.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let a: &'static [u8] = b"rekey tree payload a";
+    let b: &'static [u8] = b"rekey tree payload b";
+    encrypt_to(&pub_old, a, &tree.join("a.pqf"));
+    encrypt_to(&pub_old, b, &sub.join("b.pqf"));
+    fs::write(tree.join("notes.txt"), b"not a pqf file").unwrap();
+    (
+        priv_old,
+        pub_new,
+        priv_new,
+        vec![(tree.join("a.pqf"), a), (sub.join("b.pqf"), b)],
+    )
+}
+
+fn decrypts_to(privkey: &std::path::Path, pqf: &std::path::Path, expected: &[u8]) -> bool {
+    let out = pqf.with_extension("recovered");
+    let _ = fs::remove_file(&out);
+    let ok = std::process::Command::new(bin())
+        .args([
+            "decrypt",
+            "-k",
+            privkey.to_str().unwrap(),
+            pqf.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    ok && fs::read(&out).unwrap() == expected
+}
+
+#[test]
+fn rekey_recursive_rekeys_every_pqf_file_in_tree() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let (priv_old, pub_new, priv_new, files) = rekey_tree_fixture(dir);
+    let tree = dir.join("tree");
+
+    let output = std::process::Command::new(bin())
+        .args([
+            "--json",
+            "rekey",
+            "-k",
+            priv_old.to_str().unwrap(),
+            "-r",
+            pub_new.to_str().unwrap(),
+            "--recursive",
+            tree.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "rekey --recursive must succeed");
+    let entries: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.iter().filter(|e| e["status"] == "ok").count(), 2);
+    // encrypt_to leaves its .src inputs in the tree too; every non-.pqf
+    // file (notes.txt included) is reported as skipped, never touched.
+    assert!(entries
+        .iter()
+        .any(|e| e["status"] == "skipped-non-pqf"
+            && e["file"].as_str().unwrap().ends_with("notes.txt")));
+    assert!(entries
+        .iter()
+        .all(|e| e["status"] == "ok" || e["status"] == "skipped-non-pqf"));
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("deprecated"),
+        "rekey --recursive must not print the rotate deprecation notice"
+    );
+
+    assert_eq!(fs::read(tree.join("notes.txt")).unwrap(), b"not a pqf file");
+    for (path, plain) in &files {
+        assert!(
+            decrypts_to(&priv_new, path, plain),
+            "new key must decrypt {path:?}"
+        );
+        assert!(
+            !decrypts_to(&priv_old, path, plain),
+            "old key must not decrypt {path:?}"
+        );
+    }
+}
+
+#[test]
+fn rekey_recursive_rejects_output_flag_and_non_directory() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let (priv_old, pub_new, _, files) = rekey_tree_fixture(dir);
+
+    // -o makes no sense for an in-place tree rewrite: rejected by clap.
+    let status = std::process::Command::new(bin())
+        .args([
+            "rekey",
+            "-k",
+            priv_old.to_str().unwrap(),
+            "-r",
+            pub_new.to_str().unwrap(),
+            "--recursive",
+            "-o",
+            dir.join("x.pqf").to_str().unwrap(),
+            dir.join("tree").to_str().unwrap(),
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "rekey --recursive -o must be rejected");
+
+    // A single file is not a directory.
+    let status = std::process::Command::new(bin())
+        .args([
+            "rekey",
+            "-k",
+            priv_old.to_str().unwrap(),
+            "-r",
+            pub_new.to_str().unwrap(),
+            "--recursive",
+            files[0].0.to_str().unwrap(),
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "rekey --recursive on a file must fail");
+}
+
+#[test]
+fn rekey_on_directory_without_recursive_points_at_the_flag() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let (priv_old, pub_new, _, files) = rekey_tree_fixture(dir);
+    let output = std::process::Command::new(bin())
+        .args([
+            "rekey",
+            "-k",
+            priv_old.to_str().unwrap(),
+            "-r",
+            pub_new.to_str().unwrap(),
+            dir.join("tree").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--recursive"));
+    // Nothing was rewritten.
+    assert!(decrypts_to(&priv_old, &files[0].0, files[0].1));
+}
+
+#[test]
+fn rotate_alias_prints_deprecation_notice_and_runs_rekey_recursive() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let (priv_old, pub_new, priv_new, files) = rekey_tree_fixture(dir);
+    let output = std::process::Command::new(bin())
+        .args([
+            "rotate",
+            "--old-key",
+            priv_old.to_str().unwrap(),
+            "--new-key",
+            pub_new.to_str().unwrap(),
+            "--recursive",
+            dir.join("tree").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let notice = stderr.lines().next().unwrap_or_default();
+    assert!(
+        notice.contains("deprecated")
+            && notice.contains("pqfile rekey --recursive")
+            && notice.contains("5.0"),
+        "unexpected first stderr line: {notice}"
+    );
+    for (path, plain) in &files {
+        assert!(decrypts_to(&priv_new, path, plain));
+    }
+}
+
+#[test]
+fn rotate_is_hidden_from_help() {
+    let output = std::process::Command::new(bin())
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("rekey"));
+    assert!(!help.contains("rotate"), "rotate must be hidden: {help}");
+}
+
+// ── decrypt/check flag constraints (shared UnlockArgs group) ────────────
+
+#[test]
+fn decrypt_rejects_stealth_with_passphrase() {
+    // `check` already rejected this pair; `decrypt` used to accept it and
+    // silently ignore --passphrase (stealth files are always key-based).
+    for cmd in ["decrypt", "check"] {
+        let output = std::process::Command::new(bin())
+            .args([cmd, "--stealth", "--passphrase", "nonexistent.pqf"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{cmd} --stealth --passphrase must be a usage error"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    }
 }
 
 /// Encrypts `plain` to `pubkey_path` and writes the result to `out`, using

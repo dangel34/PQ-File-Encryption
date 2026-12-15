@@ -33,16 +33,13 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use chacha20poly1305::{
-    aead::{AeadInOut, KeyInit, Tag},
-    ChaCha20Poly1305, Key,
-};
+use chacha20poly1305::{aead::KeyInit, ChaCha20Poly1305, Key};
 use zeroize::Zeroizing;
 
 use crate::error::PqfileError;
 use crate::format::{
-    chunk_nonce, commitment_for_stream, make_chunk_aad, version_layout, PqfHeader, BASE_NONCE_LEN,
-    NONCE_LEN, VERSION_V3, VERSION_V5,
+    commitment_for_stream, open_chunk, version_layout, PqfHeader, BASE_NONCE_LEN, NONCE_LEN,
+    VERSION_V3, VERSION_V5,
 };
 use crate::secret::LockedSecret;
 
@@ -285,25 +282,21 @@ pub(crate) fn verify_and_truncate(
         let mut buf = Zeroizing::new(vec![0u8; chunk_on_disk as usize]);
         output.read_exact(&mut buf).map_err(PqfileError::Io)?;
 
-        let pt_len = header.chunk_size as usize;
-        let tag: Tag<ChaCha20Poly1305> = buf[pt_len..]
-            .try_into()
-            .expect("chunk_on_disk - chunk_size == TAG_LEN");
-        let cn = chunk_nonce(&base_nonce, last_index);
-        let (aad_buf, aad_len) = make_chunk_aad(last_index, false, &key_commitment);
-        cipher
-            .decrypt_inout_detached(
-                cn.as_slice().try_into().expect("12-byte nonce"),
-                &aad_buf[..aad_len],
-                (&mut buf[..pt_len]).into(),
-                &tag,
+        // buf is exactly chunk_size + tag, so only authentication can fail.
+        open_chunk(
+            &cipher,
+            &base_nonce,
+            last_index,
+            false,
+            &key_commitment,
+            &mut buf[..],
+        )
+        .map_err(|_| {
+            PqfileError::ResumeCheckpointInvalid(
+                "last committed chunk failed to authenticate under the checkpoint's session key"
+                    .to_string(),
             )
-            .map_err(|_| {
-                PqfileError::ResumeCheckpointInvalid(
-                    "last committed chunk failed to authenticate under the checkpoint's session key"
-                        .to_string(),
-                )
-            })?;
+        })?;
     }
 
     output.set_len(expected_len).map_err(PqfileError::Io)?;

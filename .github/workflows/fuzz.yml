@@ -23,12 +23,17 @@ jobs:
           - fuzz_fec_repair
           - fuzz_resume_checkpoint
           - fuzz_recipient_and_shares
+          - fuzz_archive_manifest
+          - fuzz_audit_record
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 # zizmor: ignore[ref-version-mismatch]
+      # cargo-fuzz needs nightly (-Zsanitizer). The explicit override is
+      # set as a workspace `rustup override` by setup-rust, so the root
+      # rust-toolchain.toml (stable pin) does not take over `cargo fuzz`.
+      - uses: $/.github/actions/setup-rust
         with:
           toolchain: nightly
 

@@ -24,6 +24,11 @@
 //! authenticators (Windows Hello, iCloud Keychain, Android) don't have the
 //! same tight resident-credential storage limits hardware security keys do,
 //! so this tradeoff is a much better default overall.
+//!
+//! Compiled only with the off-by-default `webauthn-prf` feature. On native
+//! builds with that feature, only the enrollment-file format (and its tests)
+//! is reachable; everything else is browser-only.
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -116,14 +121,11 @@ extern "C" {
 /// (native-only) and per its own doc comment isn't meant to be reused outside
 /// pqfile-cli/pqfile-gui's native path.
 pub(crate) struct Enrollment {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) credential_id: Vec<u8>,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) salt: [u8; 32],
 }
 
 impl Enrollment {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn serialize(&self) -> String {
         format!(
             "# pqfile WebAuthn passkey enrollment file.\n\

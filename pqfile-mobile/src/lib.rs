@@ -11,20 +11,27 @@
 //! `withContext(Dispatchers.IO)`), same as any other blocking native call on
 //! either platform.
 
-use std::fs::File;
-use std::io::{BufReader, Cursor};
-
-use pqfile::atomic_output::AtomicFileWriter;
 use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
+#[cfg(feature = "wipe-on-free")]
+mod wipe_alloc;
+
+// Wipes every heap block on free, which is what closes the return-value gap
+// described below (see `wipe_alloc.rs`).
+#[cfg(feature = "wipe-on-free")]
+#[global_allocator]
+static GLOBAL: wipe_alloc::WipeOnFree = wipe_alloc::WipeOnFree;
+
 // Secret hygiene: passphrases, private-key PEMs and plaintext arguments are
 // moved into `Zeroizing` on entry, and decryption output is wiped if it fails
-// part-way. Return values are a known gap: uniffi copies a returned `String` /
-// `Vec<u8>` into its own buffer and then frees ours unzeroized, and that can
-// only be closed with custom uniffi types. The Python and Node bindings do
-// wipe their copies of returned secrets.
+// part-way. Return values leave Rust through uniffi buffers that are freed
+// (or copied and then freed) outside our code; with the default
+// `wipe-on-free` feature, the global allocator above wipes those blocks when
+// they are freed. Copies the Kotlin/Swift side makes are out of reach: a
+// returned `String` can't be wiped there, a `ByteArray`/`Data` can be
+// overwritten by the app.
 
 /// A generated ML-KEM (or hybrid X25519+ML-KEM) key pair, PEM-encoded.
 #[derive(uniffi::Record)]
@@ -135,15 +142,7 @@ pub fn age_recipient_to_pem(recipient: String) -> Result<String, PqfileMobileErr
 #[uniffi::export]
 pub fn encrypt_bytes(pubkey_pem: String, plaintext: Vec<u8>) -> Result<Vec<u8>, PqfileMobileError> {
     let plaintext = Zeroizing::new(plaintext);
-    let mut output = Vec::new();
-    pqfile::encrypt::encrypt_stream(
-        &pubkey_pem,
-        plaintext.len() as u64,
-        pqfile::CHUNK_SIZE,
-        &mut Cursor::new(plaintext.as_slice()),
-        &mut output,
-    )?;
-    Ok(output)
+    Ok(pqfile::simple::encrypt_bytes(&pubkey_pem, &plaintext)?)
 }
 
 /// Decrypts a `.pqf`-format byte array produced by [`encrypt_bytes`] (or the
@@ -156,14 +155,12 @@ pub fn decrypt_bytes(
 ) -> Result<Vec<u8>, PqfileMobileError> {
     let privkey_pem = Zeroizing::new(privkey_pem);
     let passphrase = passphrase.map(Zeroizing::new);
-    // Pre-sized so it never reallocates for uncompressed files (plaintext is
-    // never longer than the ciphertext), and wiped if decryption fails
-    // part-way. On success the Vec is handed to uniffi (see the note above).
-    let mut output = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
-    pqfile::decrypt::decrypt_stream(
+    // Never reallocates for uncompressed files and is wiped if decryption
+    // fails part-way (see pqfile::simple::decrypt_bytes). On success the Vec
+    // is handed to uniffi (see the note above).
+    let mut output = pqfile::simple::decrypt_bytes(
         &privkey_pem,
-        &mut Cursor::new(ciphertext),
-        &mut *output,
+        &ciphertext,
         passphrase.as_deref().map(|p| p.as_str()),
     )?;
     Ok(std::mem::take(&mut *output))
@@ -177,20 +174,11 @@ pub fn encrypt_file(
     input_path: String,
     output_path: String,
 ) -> Result<(), PqfileMobileError> {
-    let input = File::open(input_path).map_err(pqfile::PqfileError::from)?;
-    let original_size = input.metadata().map_err(pqfile::PqfileError::from)?.len();
-    let mut reader = BufReader::new(input);
-    let mut writer =
-        AtomicFileWriter::new(output_path.as_ref()).map_err(pqfile::PqfileError::from)?;
-    pqfile::encrypt::encrypt_stream(
+    Ok(pqfile::simple::encrypt_file(
         &pubkey_pem,
-        original_size,
-        pqfile::CHUNK_SIZE,
-        &mut reader,
-        &mut writer,
-    )?;
-    writer.commit().map_err(pqfile::PqfileError::from)?;
-    Ok(())
+        input_path.as_ref(),
+        output_path.as_ref(),
+    )?)
 }
 
 /// Decrypts the `.pqf` file at `input_path` to `output_path`, streaming so
@@ -204,15 +192,10 @@ pub fn decrypt_file(
 ) -> Result<(), PqfileMobileError> {
     let privkey_pem = Zeroizing::new(privkey_pem);
     let passphrase = passphrase.map(Zeroizing::new);
-    let mut reader = BufReader::new(File::open(input_path).map_err(pqfile::PqfileError::from)?);
-    let mut writer =
-        AtomicFileWriter::new(output_path.as_ref()).map_err(pqfile::PqfileError::from)?;
-    pqfile::decrypt::decrypt_stream(
+    Ok(pqfile::simple::decrypt_file(
         &privkey_pem,
-        &mut reader,
-        &mut writer,
+        input_path.as_ref(),
+        output_path.as_ref(),
         passphrase.as_deref().map(|p| p.as_str()),
-    )?;
-    writer.commit().map_err(pqfile::PqfileError::from)?;
-    Ok(())
+    )?)
 }

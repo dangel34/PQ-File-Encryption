@@ -21,4 +21,9 @@ zeroize = "1"
 [dependencies.pyo3]
 # 0.24 caps out at Python 3.13; 0.25+ added 3.14 support.
 version = "0.30"
-features = ["extension-module"]
+# abi3-py39: build against CPython's stable ABI with Python 3.9 (the
+# `requires-python` floor in pyproject.toml) as the minimum, so one wheel per
+# platform (tagged cp39-abi3) installs on every CPython from 3.9 up, including
+# releases newer than the one it was built with. Keep this in lockstep with
+# `requires-python`.
+features = ["extension-module", "abi3-py39"]

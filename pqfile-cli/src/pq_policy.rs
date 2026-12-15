@@ -25,6 +25,14 @@
 //!
 //! Like age's `AGE_PQC_REQUIRED`, this is an opt-in guard against using a
 //! classical-only path by accident, not a change to any file format.
+//!
+//! Interactive mode (`pqfile` with no arguments, `interactive.rs`) does not
+//! go through [`check`]: it builds no `Command`. It needs no check today
+//! because its encrypt, decrypt and keygen flows only reach allowed paths
+//! (key or passphrase encryption, ML-KEM/hybrid/X-Wing keygen, no time-lock).
+//! A new interactive flow that can reach sealed sender, SSH import or
+//! time-lock must call [`is_enabled`] and refuse the same way. The GUI has
+//! its own copy of this policy (`pqfile-gui/src/pq_policy.rs`).
 
 use std::io;
 
@@ -135,7 +143,7 @@ pub(crate) fn classical_only_reason(command: &Command) -> Option<&'static str> {
             ..
         } => Some(TLOCK_REASON),
         #[cfg(feature = "tlock")]
-        Command::Decrypt { tlock: true, .. } | Command::Check { tlock: true, .. } => {
+        Command::Decrypt { unlock, .. } | Command::Check { unlock, .. } if unlock.tlock => {
             Some(TLOCK_REASON)
         }
         _ => None,

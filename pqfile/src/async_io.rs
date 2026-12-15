@@ -468,6 +468,21 @@ impl<W: AsyncWrite + Unpin> Drop for AsyncPqfWriter<W> {
     }
 }
 
+/// Appends `data` to a zeroizing buffer without leaving an unwiped copy of
+/// the old contents behind. `Vec::extend_from_slice` reallocates in place and
+/// frees the old block as is, so `Zeroizing` (which only wipes on drop) never
+/// sees it; here growth goes to a fresh buffer and the old one is dropped,
+/// and therefore wiped, by `Zeroizing`.
+fn extend_zeroizing(buf: &mut Zeroizing<Vec<u8>>, data: &[u8]) {
+    let needed = buf.len() + data.len();
+    if needed > buf.capacity() {
+        let mut grown = Zeroizing::new(Vec::with_capacity(needed.max(buf.capacity() * 2)));
+        grown.extend_from_slice(buf);
+        *buf = grown;
+    }
+    buf.extend_from_slice(data);
+}
+
 impl<W: AsyncWrite + Unpin> AsyncWrite for AsyncPqfWriter<W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -476,7 +491,17 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AsyncPqfWriter<W> {
     ) -> Poll<std::io::Result<usize>> {
         match &mut self.state {
             AsyncWriterState::Buffering { plaintext, .. } => {
-                plaintext.extend_from_slice(buf);
+                // Same cap as `encrypt_stream_async`: without it a caller (or
+                // a peer it proxies) could grow this buffer without bound.
+                if (plaintext.len() as u64).saturating_add(buf.len() as u64)
+                    > crate::format::MAX_ORIGINAL_SIZE
+                {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "AsyncPqfWriter: plaintext exceeds the maximum file size",
+                    )));
+                }
+                extend_zeroizing(plaintext, buf);
                 Poll::Ready(Ok(buf.len()))
             }
             _ => Poll::Ready(Err(std::io::Error::new(
@@ -554,6 +579,18 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AsyncPqfWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extend_zeroizing_appends_in_order_across_growth() {
+        let mut buf = Zeroizing::new(Vec::new());
+        let mut expected = Vec::new();
+        for i in 0..200u32 {
+            let piece = vec![i as u8; (i % 7) as usize + 1];
+            extend_zeroizing(&mut buf, &piece);
+            expected.extend_from_slice(&piece);
+        }
+        assert_eq!(&buf[..], &expected[..]);
+    }
     use crate::format::CHUNK_SIZE;
     use crate::keygen::keygen_bytes;
 

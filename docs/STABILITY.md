@@ -30,13 +30,15 @@ surface.
 
 | Module | What is stable |
 |--------|----------------|
-| `pqfile::encrypt` | `encrypt_bytes`, `encrypt_stream`, `encrypt_stream_multi`, `encrypt_stream_multi_anon`, `encrypt_stream_multi_anon_padded`, `encrypt_stream_compressed`, `encrypt_stream_parallel`, `encrypt_stream_pipelined`, `encrypt_stream_passphrase`, `encrypt_stream_passphrase_with_params`, `encrypt_stream_passphrase_keyfile`, `encrypt_stream_passphrase_keyfile_with_params`, `encrypt_stream_passphrase_fido2`, `encrypt_stream_passphrase_fido2_with_params`, `encrypt_stream_passphrase_webauthn_prf`, `encrypt_stream_passphrase_webauthn_prf_with_params`, `encrypt_stream_stealth`, `encrypt_mmap` (native only) |
-| `pqfile::decrypt` | `decrypt_bytes`, `decrypt_stream`, `decrypt_stream_parallel`, `decrypt_stream_passphrase`, `decrypt_stream_passphrase_with_limits`, `decrypt_stream_passphrase_keyfile`, `decrypt_stream_passphrase_keyfile_with_limits`, `decrypt_stream_passphrase_fido2`, `decrypt_stream_passphrase_fido2_with_limits`, `decrypt_stream_passphrase_webauthn_prf`, `decrypt_stream_passphrase_webauthn_prf_with_limits`, `decrypt_stream_stealth` |
+| `pqfile::encrypt` | `encrypt_bytes`, `encrypt_stream`, `encrypt_stream_multi`, `encrypt_stream_multi_anon`, `encrypt_stream_multi_anon_padded`, `encrypt_stream_compressed`, `encrypt_stream_parallel`, `encrypt_stream_pipelined`, `encrypt_stream_passphrase_with_factor` (the 8 older `encrypt_stream_passphrase[_keyfile|_fido2|_webauthn_prf][_with_params]` variants are deprecated since 4.6.0 and removed in 5.0), `encrypt_stream_stealth`, `encrypt_mmap` (native only) |
+| `pqfile::decrypt` | `decrypt_bytes`, `decrypt_stream`, `decrypt_stream_parallel`, `decrypt_stream_passphrase_with_factor` (the 8 older `decrypt_stream_passphrase[_keyfile|_fido2|_webauthn_prf][_with_limits]` variants are deprecated since 4.6.0 and removed in 5.0), `decrypt_stream_stealth` |
 | `pqfile::sign` | `sign_keygen`, `sign_keygen_bytes`, `sign_keygen_hardware`, `sign_keygen_hardware_bytes`, `sign_bytes`, `sign_file`, `verify_bytes`, `verify_file`, `encode_sig_pem`, `decode_sig_pem`, `default_sig_path`, `SignKeygenResult` |
 | `pqfile::signcrypt` | `signcrypt`, `signcrypt_bytes`, `signdecrypt` |
 | `pqfile::keygen` | `keygen`, `keygen_bytes`, `keygen_bytes_hybrid_768`, `keygen_hardware`, `keygen_bytes_hardware`, `keygen_bytes_hardware_hybrid`, `is_encrypted_key`, `is_hardware_key`, `fingerprint`, `fingerprint_pem` |
 | `pqfile::keys` | `PqfPublicKey`, `PqfPrivateKey`, `PqfSigningKey`, `PqfVerifyingKey` and all their methods |
-| `pqfile::inspect` | `inspect_stream`, `PqfHeaderInfo`, `RecipientInfo`, `PqfInfo` |
+| `pqfile::inspect` | `inspect_stream`, `PqfHeaderInfo`, `RecipientInfo`, `PqfInfo`, `describe`, `describe_with_raw_version`, `HeaderField`, `FieldSeverity`, `FieldGroup`, `kem_variant_name` |
+| `pqfile` (crate root) | `SecondFactor`, `KDF_DEFAULT_M_KIB`, `KDF_DEFAULT_T_COST`, `KDF_DEFAULT_P_COST` |
+| `pqfile::simple` | `encrypt_bytes`, `decrypt_bytes`, `encrypt_file`, `decrypt_file`, `error_message` |
 | `pqfile::reader` | `PqfReader`, `PqfInfo` |
 | `pqfile::writer` | `PqfWriter` (including `checkpoint`, `committed_chunks`, `sync_data`, and the `PqfWriter<std::fs::File>::resume` constructor) |
 | `pqfile::seek_decrypt` | `SeekableDecryptor` |
@@ -61,7 +63,7 @@ surface.
 | `pqfile::recipient_string` | `encode_pubkey`, `decode_pubkey`, `is_recipient_string` |
 | `pqfile::error` | `PqfileError` (all variants; new variants may be added in minor releases) |
 | `pqfile::distrust` | `check`, `check_against`, `check_kem_variant`, `check_key_pem`, `kem_variant_algorithm_name`, `key_pem_algorithm_name`, `DistrustEntry`, `DISTRUSTED_ALGORITHMS` |
-| `pqfile::atomic_output` | `AtomicFileWriter` (added 4.3.4) |
+| `pqfile::atomic_output` | `AtomicFileWriter` (added 4.3.4; `tmp_path` and `write_atomic` added 4.6.0) |
 
 ### Format constants
 

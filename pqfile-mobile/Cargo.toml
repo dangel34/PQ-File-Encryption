@@ -20,12 +20,25 @@ crate-type = ["lib", "cdylib", "staticlib"]
 pqfile = { path = "../pqfile" }
 # Already in the tree via pqfile; used to wipe secret arguments.
 zeroize = "1"
-uniffi = { version = "0.33", features = ["cli"] }
+uniffi = "0.33"
 thiserror = "2"
+
+[features]
+default = ["wipe-on-free"]
+# Global allocator that wipes every heap block before freeing it, so secrets
+# returned through uniffi (whose buffers are freed outside this crate's code)
+# don't linger in freed memory. See src/wipe_alloc.rs. Turn off only if this
+# crate is linked as a Rust library next to another global allocator.
+wipe-on-free = []
+# The `uniffi-bindgen` generator binary. Kept behind a feature so its tooling
+# (uniffi_bindgen, askama, basic-toml) is never compiled into the library
+# that ships in an app: `cargo run --features bindgen --bin uniffi-bindgen`.
+bindgen = ["uniffi/cli"]
 
 [[bin]]
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
 
 [dev-dependencies]
 tempfile = "3"

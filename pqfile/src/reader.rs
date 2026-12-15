@@ -4,15 +4,12 @@
 /// Compressed v6 files are not supported (use [`decrypt::decrypt_stream`] instead).
 use std::io::{self, Read};
 
-use chacha20poly1305::{
-    aead::{AeadInOut, Tag},
-    ChaCha20Poly1305,
-};
+use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::decrypt::decapsulate_stream_init;
 use crate::error::PqfileError;
-use crate::format::{chunk_nonce, fill_chunk_vec, make_chunk_aad, BASE_NONCE_LEN};
+use crate::format::{fill_chunk_vec, open_chunk, ChunkOpenError, BASE_NONCE_LEN};
 
 /// Metadata read from the `.pqf` header.
 #[non_exhaustive]
@@ -181,37 +178,32 @@ impl<R: Read> Read for PqfReader<R> {
 
                 // Decrypt current chunk.
                 let is_last = *next_ct_len == 0;
-                let cn = chunk_nonce(base_nonce, *counter);
-                let (aad_buf, aad_len) = make_chunk_aad(*counter, is_last, key_commitment);
-
-                if *current_ct_len < 16 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "chunk too short",
-                    ));
-                }
-                let ct_len = *current_ct_len - 16;
-                let tag: Tag<ChaCha20Poly1305> = current_ct[ct_len..*current_ct_len]
-                    .try_into()
-                    .expect("16-byte tag");
-                if cipher
-                    .decrypt_inout_detached(
-                        cn.as_slice().try_into().expect("12-byte nonce"),
-                        &aad_buf[..aad_len],
-                        (&mut current_ct[..ct_len]).into(),
-                        &tag,
-                    )
-                    .is_err()
-                {
-                    return Err(if is_last && *counter > 0 {
-                        io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            crate::error::PqfileError::Truncated,
-                        )
-                    } else {
-                        io::Error::new(io::ErrorKind::InvalidData, "authentication failed")
-                    });
-                }
+                let ct_len = match open_chunk(
+                    cipher,
+                    base_nonce,
+                    *counter,
+                    is_last,
+                    key_commitment,
+                    &mut current_ct[..*current_ct_len],
+                ) {
+                    Ok(n) => n,
+                    Err(ChunkOpenError::TooShort) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "chunk too short",
+                        ));
+                    }
+                    Err(ChunkOpenError::Unauthenticated) => {
+                        return Err(if is_last && *counter > 0 {
+                            io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                crate::error::PqfileError::Truncated,
+                            )
+                        } else {
+                            io::Error::new(io::ErrorKind::InvalidData, "authentication failed")
+                        });
+                    }
+                };
 
                 // Zeroize overwrites the previous chunk's plaintext so it does not linger
                 // in heap memory between reads.

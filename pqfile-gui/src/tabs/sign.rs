@@ -9,6 +9,23 @@ use crate::widgets::{
 use eframe::egui::{self, RichText, Vec2};
 use pqfile::sign;
 
+/// Sign tab state (Sign and Verify sub-tabs).
+#[derive(Default)]
+pub(crate) struct SignState {
+    pub(crate) sub_tab: SignSubTab,
+    pub(crate) sk: crate::types::FileInput,
+    pub(crate) sk_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) sk_passphrase_visible: bool,
+    pub(crate) input_file: crate::types::FileInput,
+    pub(crate) status: crate::types::OpStatus,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) sig_output_path: Option<String>,
+    pub(crate) vk: crate::types::FileInput,
+    pub(crate) verify_file: crate::types::FileInput,
+    pub(crate) sig_file: crate::types::FileInput,
+    pub(crate) verify_status: crate::types::OpStatus,
+}
+
 impl PqfileApp {
     pub(crate) fn show_sign(&mut self, ui: &mut egui::Ui, dark: bool) {
         if tab_heading_help(ui, "Digital Signatures  (ML-DSA-65 / SLH-DSA)", dark) {
@@ -27,7 +44,7 @@ impl PqfileApp {
 
         seg_tabs(
             ui,
-            &mut self.sign_sub_tab,
+            &mut self.sign.sub_tab,
             &[
                 ("Sign File", SignSubTab::Sign),
                 ("Verify Signature", SignSubTab::Verify),
@@ -35,7 +52,7 @@ impl PqfileApp {
             dark,
         );
 
-        match self.sign_sub_tab {
+        match self.sign.sub_tab {
             SignSubTab::Sign => self.show_sign_file_section(ui, dark),
             SignSubTab::Verify => self.show_verify_section(ui, dark),
         }
@@ -50,18 +67,18 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Signing private key (.pem)",
-                &mut self.sign_sk,
+                &mut self.sign.sk,
                 "PEM",
                 &["pem"],
                 dark,
             );
-            sig_algorithm_hint(ui, self.sign_sk.as_str(), dark);
+            sig_algorithm_hint(ui, self.sign.sk.as_str(), dark);
             ui.add_space(4.0);
             pp_submitted = passphrase_row(
                 ui,
                 "Passphrase (if encrypted key):",
-                &mut self.sign_sk_passphrase,
-                &mut self.sign_sk_passphrase_visible,
+                &mut self.sign.sk_passphrase,
+                &mut self.sign.sk_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -69,7 +86,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "File to sign",
-                &mut self.sign_input_file,
+                &mut self.sign.input_file,
                 "Any file",
                 &[],
                 dark,
@@ -77,7 +94,7 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.sign_sk.loaded() && self.sign_input_file.loaded();
+        let ready = self.sign.sk.loaded() && self.sign.input_file.loaded();
         crate::widgets::action_button(
             ui,
             "✏  Sign File",
@@ -93,51 +110,47 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::widgets::reveal_button_if_ok(
             ui,
-            &self.sign_status,
-            &self.sign_sig_output_path,
+            &self.sign.status,
+            &self.sign.sig_output_path,
             dark,
         );
 
-        show_status(ui, &self.sign_status, dark);
+        show_status(ui, &self.sign.status, dark);
     }
 
-    fn do_sign_file(&mut self) {
-        let sk_pem = match self.sign_sk.as_str().map(str::to_owned) {
+    pub(crate) fn do_sign_file(&mut self) {
+        let sk_pem = match self.sign.sk.as_str().map(str::to_owned) {
             Some(s) => s,
             None => {
-                self.sign_status = OpStatus::Err("Load a signing private key first.".to_owned());
+                self.sign.status = OpStatus::Err("Load a signing private key first.".to_owned());
                 return;
             }
         };
-        let data = match self.sign_input_file.data.clone() {
+        let data = match self.sign.input_file.data.clone() {
             Some(d) => d,
             None => {
-                self.sign_status = OpStatus::Err("Choose a file to sign.".to_owned());
+                self.sign.status = OpStatus::Err("Choose a file to sign.".to_owned());
                 return;
             }
         };
-        let passphrase = if self.sign_sk_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new((*self.sign_sk_passphrase).clone()))
-        };
+        let passphrase = crate::widgets::take_passphrase(&mut self.sign.sk_passphrase);
 
         let sig_bytes =
             match sign::sign_bytes(&sk_pem, &data, passphrase.as_deref().map(String::as_str)) {
                 Ok(b) => b,
                 Err(e) => {
-                    self.sign_status = OpStatus::Err(e.to_string());
+                    self.sign.status = OpStatus::Err(e.to_string());
                     return;
                 }
             };
 
         let sig_pem = sign::encode_sig_pem(&sig_bytes);
-        let sig_filename = format!("{}.sig", self.sign_input_file.name);
+        let sig_filename = format!("{}.sig", self.sign.input_file.name);
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             use std::path::PathBuf;
-            let native_path: PathBuf = if let Some(input_path) = &self.sign_input_file.path {
+            let native_path: PathBuf = if let Some(input_path) = &self.sign.input_file.path {
                 let base = sign::default_sig_path(input_path);
                 if self.settings.output_dir.is_empty() {
                     base
@@ -148,8 +161,8 @@ impl PqfileApp {
             } else {
                 PathBuf::from(&sig_filename)
             };
-            self.sign_sig_output_path = Some(native_path.to_string_lossy().into_owned());
-            self.sign_status = save_result(
+            self.sign.sig_output_path = Some(native_path.to_string_lossy().into_owned());
+            self.sign.status = save_result(
                 &sig_filename,
                 &sig_pem,
                 Some(native_path),
@@ -159,7 +172,7 @@ impl PqfileApp {
 
         #[cfg(target_arch = "wasm32")]
         {
-            self.sign_status = save_result(&sig_filename, &sig_pem, None, false);
+            self.sign.status = save_result(&sig_filename, &sig_pem, None, false);
         }
     }
 
@@ -171,17 +184,17 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Verifying public key (.pem)",
-                &mut self.sign_vk,
+                &mut self.sign.vk,
                 "PEM",
                 &["pem"],
                 dark,
             );
-            sig_algorithm_hint(ui, self.sign_vk.as_str(), dark);
+            sig_algorithm_hint(ui, self.sign.vk.as_str(), dark);
             ui.add_space(4.0);
             file_row(
                 ui,
                 "File to verify",
-                &mut self.sign_verify_file,
+                &mut self.sign.verify_file,
                 "Any file",
                 &[],
                 dark,
@@ -190,7 +203,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Signature file (.sig)",
-                &mut self.sign_sig_file,
+                &mut self.sign.sig_file,
                 "SIG",
                 &["sig"],
                 dark,
@@ -199,7 +212,7 @@ impl PqfileApp {
         ui.add_space(8.0);
 
         let ready =
-            self.sign_vk.loaded() && self.sign_verify_file.loaded() && self.sign_sig_file.loaded();
+            self.sign.vk.loaded() && self.sign.verify_file.loaded() && self.sign.sig_file.loaded();
         if ui
             .add_enabled(
                 ready,
@@ -217,29 +230,29 @@ impl PqfileApp {
             self.do_verify();
         }
 
-        show_status(ui, &self.sign_verify_status, dark);
+        show_status(ui, &self.sign.verify_status, dark);
     }
 
     fn do_verify(&mut self) {
-        let vk_pem = match self.sign_vk.as_str().map(str::to_owned) {
+        let vk_pem = match self.sign.vk.as_str().map(str::to_owned) {
             Some(s) => s,
             None => {
-                self.sign_verify_status =
+                self.sign.verify_status =
                     OpStatus::Err("Load a verifying public key first.".to_owned());
                 return;
             }
         };
-        let data = match self.sign_verify_file.data.clone() {
+        let data = match self.sign.verify_file.data.clone() {
             Some(d) => d,
             None => {
-                self.sign_verify_status = OpStatus::Err("Choose a file to verify.".to_owned());
+                self.sign.verify_status = OpStatus::Err("Choose a file to verify.".to_owned());
                 return;
             }
         };
-        let sig_pem_bytes = match self.sign_sig_file.data.clone() {
+        let sig_pem_bytes = match self.sign.sig_file.data.clone() {
             Some(d) => d,
             None => {
-                self.sign_verify_status = OpStatus::Err("Load a .sig signature file.".to_owned());
+                self.sign.verify_status = OpStatus::Err("Load a .sig signature file.".to_owned());
                 return;
             }
         };
@@ -247,20 +260,20 @@ impl PqfileApp {
         let sig_bytes = match sign::decode_sig_pem(&sig_pem_bytes) {
             Ok(b) => b,
             Err(e) => {
-                self.sign_verify_status = OpStatus::Err(format!("Invalid .sig file: {e}"));
+                self.sign.verify_status = OpStatus::Err(format!("Invalid .sig file: {e}"));
                 return;
             }
         };
 
         match sign::verify_bytes(&vk_pem, &data, &sig_bytes) {
             Ok(()) => {
-                self.sign_verify_status = OpStatus::Ok(format!(
+                self.sign.verify_status = OpStatus::Ok(format!(
                     "Signature VALID   {}  verified by  {}",
-                    self.sign_verify_file.name, self.sign_vk.name,
+                    self.sign.verify_file.name, self.sign.vk.name,
                 ));
             }
             Err(e) => {
-                self.sign_verify_status = OpStatus::Err(format!("Signature INVALID: {e}"));
+                self.sign.verify_status = OpStatus::Err(format!("Signature INVALID: {e}"));
             }
         }
     }

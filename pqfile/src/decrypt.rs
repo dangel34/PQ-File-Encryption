@@ -4,7 +4,7 @@ use std::io;
 use std::io::{Cursor, Read, Write};
 
 use chacha20poly1305::{
-    aead::{Aead, AeadInOut, KeyInit, Payload, Tag},
+    aead::{Aead, KeyInit, Payload, Tag},
     ChaCha20Poly1305, Key, Nonce,
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -12,21 +12,16 @@ use zeroize::Zeroizing;
 
 use crate::error::PqfileError;
 use crate::format::{
-    chunk_nonce, commitment_for_stream, commitment_for_v10, ct_len_for_variant, fill_chunk_vec,
-    hybrid_hkdf, make_chunk_aad, version_layout, PqfHeader, PqfHeaderV4, PqfHeaderV7, PqfHeaderV8,
-    RecipientEntryV8, BASE_NONCE_LEN, CHUNK_SIZE, COMPRESSION_NONE, COMPRESSION_ZSTD,
-    HYBRID_CT_LEN_768, HYBRID_SEED_LEN_768, KEM_CT_LEN_1024, KEM_CT_LEN_512, KEM_CT_LEN_768,
-    KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING,
-    NONCE_LEN, VERSION, VERSION_AUTH_BIT, VERSION_V10, VERSION_V3, VERSION_V4, VERSION_V5,
-    VERSION_V6, VERSION_V7, VERSION_V8, VERSION_V9, WRAPPED_KEY_LEN,
+    commitment_for_stream, commitment_for_v10, ct_len_for_variant, fill_chunk_vec, hybrid_hkdf,
+    open_chunk, version_layout, PqfHeader, PqfHeaderV4, PqfHeaderV7, PqfHeaderV8, RecipientEntryV8,
+    BASE_NONCE_LEN, CHUNK_SIZE, COMPRESSION_NONE, COMPRESSION_ZSTD, HYBRID_CT_LEN_768,
+    HYBRID_SEED_LEN_768, KEM_CT_LEN_1024, KEM_CT_LEN_512, KEM_CT_LEN_768, KEM_VARIANT_1024,
+    KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING, NONCE_LEN,
+    VERSION, VERSION_AUTH_BIT, VERSION_V10, VERSION_V3, VERSION_V4, VERSION_V5, VERSION_V6,
+    VERSION_V7, VERSION_V8, VERSION_V9, WRAPPED_KEY_LEN,
 };
-use crate::hardware;
 use crate::kem_backend::{ActiveKemBackend, KemBackend, KemSize};
-use crate::keygen::{
-    PRIV_ENC_TAG, PRIV_ENC_TAG_1024, PRIV_ENC_TAG_512, PRIV_ENC_TAG_HYBRID_768, PRIV_ENC_TAG_XWING,
-    PRIV_TAG, PRIV_TAG_1024, PRIV_TAG_512, PRIV_TAG_HYBRID_768, PRIV_TAG_XWING,
-};
-use crate::passphrase;
+use crate::second_factor::SecondFactor;
 use crate::secret::LockedSecret;
 
 enum DkVariant {
@@ -476,13 +471,18 @@ pub fn decrypt_stream_stealth(
 /// the function returns [`PqfileError::KdfLimitExceeded`] before running the KDF.
 /// Use [`decrypt_stream_passphrase_with_limits`] to accept a higher cost.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase(
     passphrase: &str,
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_with_limits(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
+        SecondFactor::None,
         crate::passphrase::ARGON2_M_COST,
         crate::passphrase::ARGON2_T_COST,
         reader,
@@ -496,6 +496,10 @@ pub fn decrypt_stream_passphrase(
 /// (iterations). Both limits must be ≥ 1. If the file's parameters exceed either
 /// limit, [`PqfileError::KdfLimitExceeded`] is returned before the KDF runs.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase_with_limits(
     passphrase: &str,
     max_m_kib: u32,
@@ -503,7 +507,7 @@ pub fn decrypt_stream_passphrase_with_limits(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_inner(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
         SecondFactor::None,
         max_m_kib,
@@ -522,15 +526,19 @@ pub fn decrypt_stream_passphrase_with_limits(
 /// keyfile; a wrong keyfile surfaces as [`PqfileError::DecryptionFailure`],
 /// indistinguishable from a wrong passphrase.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase_keyfile(
     passphrase: &str,
     keyfile: &[u8],
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_keyfile_with_limits(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
-        keyfile,
+        SecondFactor::Keyfile(keyfile),
         crate::passphrase::ARGON2_M_COST,
         crate::passphrase::ARGON2_T_COST,
         reader,
@@ -541,6 +549,10 @@ pub fn decrypt_stream_passphrase_keyfile(
 /// [`decrypt_stream_passphrase_keyfile`] with a custom KDF ceiling.
 /// See [`decrypt_stream_passphrase_with_limits`] for the ceiling semantics.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase_keyfile_with_limits(
     passphrase: &str,
     keyfile: &[u8],
@@ -549,7 +561,7 @@ pub fn decrypt_stream_passphrase_keyfile_with_limits(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_inner(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
         SecondFactor::Keyfile(keyfile),
         max_m_kib,
@@ -571,15 +583,19 @@ pub fn decrypt_stream_passphrase_keyfile_with_limits(
 /// was not encrypted with a FIDO2 second factor; a wrong token surfaces as
 /// [`PqfileError::DecryptionFailure`], indistinguishable from a wrong passphrase.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase_fido2(
     passphrase: &str,
     hmac_secret: &[u8; 32],
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_fido2_with_limits(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
-        hmac_secret,
+        SecondFactor::Fido2(hmac_secret),
         crate::passphrase::ARGON2_M_COST,
         crate::passphrase::ARGON2_T_COST,
         reader,
@@ -590,6 +606,10 @@ pub fn decrypt_stream_passphrase_fido2(
 /// [`decrypt_stream_passphrase_fido2`] with a custom KDF ceiling.
 /// See [`decrypt_stream_passphrase_with_limits`] for the ceiling semantics.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase_fido2_with_limits(
     passphrase: &str,
     hmac_secret: &[u8; 32],
@@ -598,7 +618,7 @@ pub fn decrypt_stream_passphrase_fido2_with_limits(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_inner(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
         SecondFactor::Fido2(hmac_secret),
         max_m_kib,
@@ -623,15 +643,19 @@ pub fn decrypt_stream_passphrase_fido2_with_limits(
 /// [`PqfileError::DecryptionFailure`], indistinguishable from a wrong
 /// passphrase.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase_webauthn_prf(
     passphrase: &str,
     prf_output: &[u8; 32],
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_webauthn_prf_with_limits(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
-        prf_output,
+        SecondFactor::WebauthnPrf(prf_output),
         crate::passphrase::ARGON2_M_COST,
         crate::passphrase::ARGON2_T_COST,
         reader,
@@ -642,6 +666,10 @@ pub fn decrypt_stream_passphrase_webauthn_prf(
 /// [`decrypt_stream_passphrase_webauthn_prf`] with a custom KDF ceiling.
 /// See [`decrypt_stream_passphrase_with_limits`] for the ceiling semantics.
 #[must_use = "decryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `decrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn decrypt_stream_passphrase_webauthn_prf_with_limits(
     passphrase: &str,
     prf_output: &[u8; 32],
@@ -650,7 +678,7 @@ pub fn decrypt_stream_passphrase_webauthn_prf_with_limits(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    decrypt_stream_passphrase_inner(
+    decrypt_stream_passphrase_with_factor(
         passphrase,
         SecondFactor::WebauthnPrf(prf_output),
         max_m_kib,
@@ -660,14 +688,40 @@ pub fn decrypt_stream_passphrase_webauthn_prf_with_limits(
     )
 }
 
-/// Which v10 second factor (if any) the caller is presenting at decrypt time.
-/// Distinct from the header's own flag bits, which record what the file
-/// actually requires; [`decrypt_stream_passphrase_inner`] reconciles the two.
-enum SecondFactor<'a> {
-    None,
-    Keyfile(&'a [u8]),
-    Fido2(&'a [u8; 32]),
-    WebauthnPrf(&'a [u8; 32]),
+/// Decrypts a v10 passphrase-only `.pqf` stream, presenting an optional
+/// [`SecondFactor`], with a caller-chosen KDF ceiling.
+///
+/// This one function covers every passphrase decrypt variant:
+/// [`decrypt_stream_passphrase`] is `SecondFactor::None` with the default
+/// ceiling (`max_m_kib` = 65536, `max_t` = 3), `_with_limits` takes a custom
+/// ceiling, and the `_keyfile`, `_fido2` and `_webauthn_prf` variants are the
+/// corresponding [`SecondFactor`] kinds. See
+/// [`decrypt_stream_passphrase_with_limits`] for the ceiling semantics.
+///
+/// The factor presented is reconciled against the one the header requires
+/// before the KDF runs.
+///
+/// # Errors
+///
+/// - `KeyfileRequired` / `Fido2Required` / `WebauthnPrfRequired` if the file
+///   needs a factor and a different one (or none) was given.
+/// - `KeyfileNotRequired` / `Fido2NotRequired` / `WebauthnPrfNotRequired` if a
+///   factor was given but the file needs none.
+/// - `KdfLimitExceeded` / `KdfParallelismLimitExceeded` if the header's
+///   Argon2id parameters exceed the ceiling.
+/// - `DecryptionFailure` for a wrong passphrase or wrong factor value (the
+///   two are indistinguishable), `Truncated` for a cut-off stream, and
+///   `UnsupportedVersion` for a non-v10 file.
+#[must_use = "decryption result must be used"]
+pub fn decrypt_stream_passphrase_with_factor(
+    passphrase: &str,
+    second_factor: SecondFactor<'_>,
+    max_m_kib: u32,
+    max_t: u32,
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+) -> Result<(), PqfileError> {
+    decrypt_stream_passphrase_inner(passphrase, second_factor, max_m_kib, max_t, reader, writer)
 }
 
 /// The header's own required second factor, reduced from its raw flag byte.
@@ -1107,34 +1161,17 @@ pub(crate) fn decrypt_v3_chunks(
         let next_len = fill_chunk_vec(reader, &mut next, max_chunk)?;
         let is_last = next_len == 0;
 
-        let cn = chunk_nonce(base_nonce, counter);
-        let (aad_buf, aad_len) = make_chunk_aad(counter, is_last, key_commitment);
-
-        if current_len < 16 {
-            return Err(PqfileError::DecryptionFailure);
-        }
-        let ct_len = current_len - 16;
-        let tag: Tag<ChaCha20Poly1305> = current[ct_len..current_len]
-            .try_into()
-            .expect("16-byte tag");
-        match cipher.decrypt_inout_detached(
-            cn.as_slice().try_into().expect("12-byte nonce"),
-            &aad_buf[..aad_len],
-            (&mut current[..ct_len]).into(),
-            &tag,
-        ) {
-            Ok(_) => {}
-            Err(_) => {
-                // is_last is true when next_len == 0 (nothing more in stream).
-                // If we've successfully decrypted at least one prior chunk (counter > 0)
-                // this pattern is characteristic of a stream truncated at a chunk boundary.
-                return Err(if is_last && counter > 0 {
-                    PqfileError::Truncated
-                } else {
-                    PqfileError::DecryptionFailure
-                });
-            }
-        }
+        // is_last is true when next_len == 0 (nothing more in stream); see
+        // ChunkOpenError::stream_error for the Truncated-vs-DecryptionFailure rule.
+        let ct_len = open_chunk(
+            cipher,
+            base_nonce,
+            counter,
+            is_last,
+            key_commitment,
+            &mut current[..current_len],
+        )
+        .map_err(|e| e.stream_error(counter, is_last))?;
 
         writer.write_all(&current[..ct_len])?;
 
@@ -1167,85 +1204,29 @@ fn locked_seed(seed: &[u8]) -> Result<LockedSecret<64>, PqfileError> {
 }
 
 fn derive_dk(privkey_pem: &str, passphrase: Option<&str>) -> Result<DkVariant, PqfileError> {
-    let pem = crate::secret_pem::parse(privkey_pem)
-        .map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
-    let raw = pem.contents();
+    use crate::privkey::{with_kem_seed, HardwareKeys};
 
-    match pem.tag() {
-        // ── Hardware key stubs: load seed from OS credential store ────────────
-        t if t == hardware::HW_TAG_512 => {
-            let seed = hardware::load_seed(raw)?;
-            Ok(DkVariant::Kem512(locked_seed(seed.as_slice())?))
-        }
-        t if t == hardware::HW_TAG_768 => {
-            let seed = hardware::load_seed(raw)?;
-            Ok(DkVariant::Kem768(locked_seed(seed.as_slice())?))
-        }
-        t if t == hardware::HW_TAG_1024 => {
-            let seed = hardware::load_seed(raw)?;
-            Ok(DkVariant::Kem1024(locked_seed(seed.as_slice())?))
-        }
-        t if t == hardware::HW_TAG_HYBRID_768 => {
-            let seed = hardware::load_seed(raw)?;
-            if seed.len() != HYBRID_SEED_LEN_768 {
-                return Err(PqfileError::InvalidKeyLength {
-                    expected: HYBRID_SEED_LEN_768,
-                    got: seed.len(),
-                });
+    with_kem_seed(
+        privkey_pem,
+        passphrase,
+        HardwareKeys::Load,
+        |_, _| PqfileError::InvalidPem("unrecognised private key tag".to_owned()),
+        |variant, seed| match variant {
+            KEM_VARIANT_512 => Ok(DkVariant::Kem512(locked_seed(seed)?)),
+            KEM_VARIANT_768 => Ok(DkVariant::Kem768(locked_seed(seed)?)),
+            KEM_VARIANT_1024 => Ok(DkVariant::Kem1024(locked_seed(seed)?)),
+            KEM_VARIANT_HYBRID_768 => {
+                let seed: &[u8; HYBRID_SEED_LEN_768] =
+                    seed.try_into().map_err(|_| PqfileError::InvalidKeyLength {
+                        expected: HYBRID_SEED_LEN_768,
+                        got: seed.len(),
+                    })?;
+                derive_hybrid_dk_from_seed(seed)
             }
-            let mut seed_arr = Zeroizing::new([0u8; HYBRID_SEED_LEN_768]);
-            seed_arr.copy_from_slice(&seed);
-            derive_hybrid_dk_from_seed(&seed_arr)
-        }
-        t if t == hardware::HW_TAG_XWING => {
-            let seed = hardware::load_seed(raw)?;
-            xwing_dk(&seed)
-        }
-        // ── Passphrase-encrypted keys ─────────────────────────────────────────
-        t if t == PRIV_ENC_TAG_512 => {
-            let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-            let seed = passphrase::decrypt_seed(raw, pp)?;
-            Ok(DkVariant::Kem512(locked_seed(seed.as_slice())?))
-        }
-        t if t == PRIV_ENC_TAG => {
-            let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-            let seed = passphrase::decrypt_seed(raw, pp)?;
-            Ok(DkVariant::Kem768(locked_seed(seed.as_slice())?))
-        }
-        t if t == PRIV_ENC_TAG_1024 => {
-            let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-            let seed = passphrase::decrypt_seed(raw, pp)?;
-            Ok(DkVariant::Kem1024(locked_seed(seed.as_slice())?))
-        }
-        t if t == PRIV_TAG_512 => Ok(DkVariant::Kem512(locked_seed(raw)?)),
-        t if t == PRIV_TAG => Ok(DkVariant::Kem768(locked_seed(raw)?)),
-        t if t == PRIV_TAG_1024 => Ok(DkVariant::Kem1024(locked_seed(raw)?)),
-        t if t == PRIV_ENC_TAG_HYBRID_768 => {
-            let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-            let seed = passphrase::decrypt_hybrid_seed(raw, pp)?;
-            derive_hybrid_dk_from_seed(&seed)
-        }
-        t if t == PRIV_TAG_HYBRID_768 => {
-            if raw.len() != HYBRID_SEED_LEN_768 {
-                return Err(PqfileError::InvalidKeyLength {
-                    expected: HYBRID_SEED_LEN_768,
-                    got: raw.len(),
-                });
-            }
-            let mut seed = Zeroizing::new([0u8; HYBRID_SEED_LEN_768]);
-            seed.copy_from_slice(raw);
-            derive_hybrid_dk_from_seed(&seed)
-        }
-        t if t == PRIV_ENC_TAG_XWING => {
-            let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-            let seed = passphrase::decrypt_xwing_seed(raw, pp)?;
-            xwing_dk(seed.as_slice())
-        }
-        t if t == PRIV_TAG_XWING => xwing_dk(raw),
-        _ => Err(PqfileError::InvalidPem(
-            "unrecognised private key tag".to_owned(),
-        )),
-    }
+            KEM_VARIANT_XWING => xwing_dk(seed),
+            v => Err(PqfileError::UnsupportedKem(v)),
+        },
+    )
 }
 
 fn xwing_dk(seed: &[u8]) -> Result<DkVariant, PqfileError> {
@@ -1385,7 +1366,10 @@ pub fn decrypt_stream_parallel(
     let header = PqfHeader::read_body(reader, version)?;
     check_kem_variant_match(dk.kem_variant(), header.kem_variant)?;
     let ss_bytes = decapsulate_shared_secret(&dk, &header.kem_ciphertext)?;
-    let key_bytes = Zeroizing::new(*ss_bytes);
+    // One cipher, built straight from the locked secret and shared by every
+    // rayon worker (it is `Sync`): no unlocked copy of the key, and no
+    // per-chunk key setup.
+    let cipher = ChaCha20Poly1305::new(ss_bytes.as_ref().try_into().expect("32-byte key"));
     let chunk_size = header.chunk_size as usize;
     let max_chunk = chunk_size + 16;
     let base_nonce: [u8; BASE_NONCE_LEN] = header.nonce[..BASE_NONCE_LEN]
@@ -1393,7 +1377,7 @@ pub fn decrypt_stream_parallel(
         .expect("BASE_NONCE_LEN <= NONCE_LEN; field type guarantees 12 bytes");
 
     let key_commitment = commitment_for_stream(
-        key_bytes.as_ref(),
+        ss_bytes.as_ref(),
         version,
         &header.nonce,
         header.original_size,
@@ -1446,32 +1430,16 @@ pub fn decrypt_stream_parallel(
                     .checked_add(i as u32)
                     .ok_or(PqfileError::DecryptionFailure)?;
                 let is_last = batch_is_final && i == batch_len - 1;
-                let cn = chunk_nonce(&base_nonce, c);
-                let (aad_buf, aad_len) = make_chunk_aad(c, is_last, &key_commitment);
-                if ct_len < 16 {
-                    return Err(PqfileError::DecryptionFailure);
-                }
-                let pt_len = ct_len - 16;
-                let tag: Tag<ChaCha20Poly1305> =
-                    ct_buf[pt_len..ct_len].try_into().expect("16-byte tag");
-                let cipher =
-                    ChaCha20Poly1305::new(key_bytes.as_ref().try_into().expect("32-byte key"));
-                cipher
-                    .decrypt_inout_detached(
-                        cn.as_slice().try_into().expect("12-byte nonce"),
-                        &aad_buf[..aad_len],
-                        (&mut ct_buf[..pt_len]).into(),
-                        &tag,
-                    )
-                    .map_err(|_| {
-                        // Mirror decrypt_v3_chunks: a final-chunk AEAD failure after at
-                        // least one prior chunk indicates truncation, not bit corruption.
-                        if is_last && c > 0 {
-                            PqfileError::Truncated
-                        } else {
-                            PqfileError::DecryptionFailure
-                        }
-                    })?;
+                // Same Truncated-vs-DecryptionFailure mapping as decrypt_v3_chunks.
+                let pt_len = open_chunk(
+                    &cipher,
+                    &base_nonce,
+                    c,
+                    is_last,
+                    &key_commitment,
+                    &mut ct_buf[..ct_len],
+                )
+                .map_err(|e| e.stream_error(c, is_last))?;
                 ct_buf.truncate(pt_len);
                 // Wrap in Zeroizing so plaintext bytes are overwritten when the Vec is dropped.
                 Ok(Zeroizing::new(ct_buf))
@@ -1493,7 +1461,114 @@ pub fn decrypt_stream_parallel(
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // exercises the deprecated wrappers until 5.0
 mod tests {
+    /// Pins `derive_dk`'s behaviour for every private-key fixture (see
+    /// `crate::privkey::fixtures`): error variants and messages, legacy and
+    /// passphrase handling, and that a loaded key matches its public key.
+    #[test]
+    fn derive_dk_loader_characterization() {
+        use crate::privkey::fixtures::{check, outcome};
+
+        fn dk_pub_bytes(dk: &DkVariant) -> Vec<u8> {
+            let ml = |size, seed: &LockedSecret<64>| ActiveKemBackend::ek_from_seed(size, seed);
+            match dk {
+                DkVariant::Kem512(s) => ml(KemSize::Kem512, s),
+                DkVariant::Kem768(s) => ml(KemSize::Kem768, s),
+                DkVariant::Kem1024(s) => ml(KemSize::Kem1024, s),
+                DkVariant::HybridKem768 { x25519_sk, ml_seed } => {
+                    let mut v = X25519PublicKey::from(x25519_sk).as_bytes().to_vec();
+                    v.extend(ml(KemSize::Kem768, ml_seed));
+                    v
+                }
+                DkVariant::XWing(dk) => crate::xwing::ek_bytes(dk),
+            }
+        }
+
+        check(DERIVE_DK_EXPECTED, |c| {
+            outcome(derive_dk(&c.pem, c.passphrase), |dk| {
+                let name = match &dk {
+                    DkVariant::Kem512(_) => "Kem512",
+                    DkVariant::Kem768(_) => "Kem768",
+                    DkVariant::Kem1024(_) => "Kem1024",
+                    DkVariant::HybridKem768 { .. } => "HybridKem768",
+                    DkVariant::XWing(_) => "XWing",
+                };
+                let want = c
+                    .expect_pub
+                    .as_deref()
+                    .map(|p| pem::parse(p).unwrap().contents().to_vec());
+                let matches = want.as_deref() == Some(dk_pub_bytes(&dk).as_slice());
+                format!("{name}:pub-match={matches}")
+            })
+        });
+    }
+
+    const DERIVE_DK_EXPECTED: &[(&str, &str)] = &[
+        ("plain-512", "ok:Kem512:pub-match=true"),
+        ("plain-768", "ok:Kem768:pub-match=true"),
+        ("plain-1024", "ok:Kem1024:pub-match=true"),
+        ("plain-hybrid", "ok:HybridKem768:pub-match=true"),
+        ("plain-xwing", "ok:XWing:pub-match=true"),
+        ("plain-768-passphrase-ignored", "ok:Kem768:pub-match=true"),
+        ("enc-512", "ok:Kem512:pub-match=true"),
+        ("enc-768", "ok:Kem768:pub-match=true"),
+        ("enc-1024", "ok:Kem1024:pub-match=true"),
+        ("enc-hybrid", "ok:HybridKem768:pub-match=true"),
+        ("enc-xwing", "ok:XWing:pub-match=true"),
+        ("enc-768-no-passphrase", "PassphraseRequired"),
+        ("enc-hybrid-no-passphrase", "PassphraseRequired"),
+        ("enc-xwing-no-passphrase", "PassphraseRequired"),
+        ("enc-768-wrong-passphrase", "WrongPassphrase"),
+        ("enc-hybrid-wrong-passphrase", "WrongPassphrase"),
+        ("enc-xwing-wrong-passphrase", "WrongPassphrase"),
+        ("legacy-512", "LegacyKeyFormat"),
+        ("legacy-768", "LegacyKeyFormat"),
+        ("legacy-1024", "LegacyKeyFormat"),
+        ("legacy-hybrid", "LegacyKeyFormat"),
+        ("legacy-768-wrong-passphrase", "WrongPassphrase"),
+        ("legacy-xwing", "WrongPassphrase"),
+        (
+            "corrupt-base64",
+            "InvalidPem(\"invalid data: Invalid symbol 33, offset 0.\")",
+        ),
+        ("not-pem", "InvalidPem(\"malformedframing\")"),
+        (
+            "public-key-pem",
+            "InvalidPem(\"unrecognised private key tag\")",
+        ),
+        (
+            "signing-key-tag",
+            "InvalidPem(\"unrecognised private key tag\")",
+        ),
+        (
+            "hw-signing-stub",
+            "InvalidPem(\"unrecognised private key tag\")",
+        ),
+        (
+            "hw-kem-stub-garbage",
+            "InvalidPem(\"unsupported hardware key stub version: 0xff\")",
+        ),
+        ("short-768", "InvalidKeyLength { expected: 64, got: 63 }"),
+        ("long-512", "InvalidKeyLength { expected: 64, got: 65 }"),
+        ("short-1024", "InvalidKeyLength { expected: 64, got: 10 }"),
+        ("short-hybrid", "InvalidKeyLength { expected: 96, got: 95 }"),
+        ("short-xwing", "InvalidKeyLength { expected: 32, got: 31 }"),
+        ("long-xwing", "InvalidKeyLength { expected: 32, got: 33 }"),
+        (
+            "enc-768-short-body",
+            "InvalidKeyLength { expected: 108, got: 50 }",
+        ),
+        (
+            "enc-hybrid-short-body",
+            "InvalidKeyLength { expected: 140, got: 50 }",
+        ),
+        (
+            "enc-xwing-short-body",
+            "InvalidKeyLength { expected: 76, got: 50 }",
+        ),
+    ];
+
     use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     use crate::encrypt::encrypt_stream_compressed;

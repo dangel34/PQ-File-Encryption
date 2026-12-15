@@ -376,27 +376,45 @@ fn read_manifest<R: Read>(reader: &mut R) -> Result<Vec<ArchiveEntry>, PqfileErr
 // ── Path safety ───────────────────────────────────────────────────────────────
 
 /// Returns `true` if `name` is a Windows reserved device name (CON, NUL, AUX, PRN,
-/// COM1-COM9, LPT1-LPT9). On Windows, creating files with these names causes I/O to
-/// be redirected to system devices rather than regular files.
+/// CONIN$, CONOUT$, COM1-COM9, LPT1-LPT9, and the superscript COM¹-³/LPT¹-³).
+/// On Windows, creating files with these names causes I/O to be redirected to
+/// system devices rather than regular files.
 fn is_windows_device_name(name: &std::ffi::OsStr) -> bool {
     let s = match name.to_str() {
         Some(s) => s.to_ascii_uppercase(),
         None => return false,
     };
-    // Strip any extension (e.g. "NUL.txt" is still a device on Windows).
-    let base = s.split('.').next().unwrap_or(&s);
+    // Match the way Win32 resolves device names: anything from the first `.`
+    // or `:` is ignored ("NUL.txt", "CON:x" are devices), and so are trailing
+    // spaces ("NUL ", "NUL .txt").
+    let base = s
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(&s)
+        .trim_end_matches(' ');
     match base {
-        "CON" | "PRN" | "AUX" | "NUL" => true,
-        s if s.len() == 4 => {
-            let (prefix, digit) = s.split_at(3);
-            let d = digit
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit() && c != '0');
-            matches!(prefix, "COM" | "LPT") && d
-        }
-        _ => false,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        // `strip_prefix` on an ASCII prefix never splits a character, so
+        // non-ASCII names like "ab\u{e9}" are safe here (an earlier byte-index
+        // split panicked on them; found by fuzz_archive_manifest).
+        b => b
+            .strip_prefix("COM")
+            .or_else(|| b.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                    || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
+            }),
     }
+}
+
+/// Windows-only name rules: a `:` names an NTFS alternate data stream
+/// ("report.txt:hidden") or a device suffix, and Win32 silently drops
+/// trailing dots and spaces, so "a.txt." would land on "a.txt" and slip past
+/// the duplicate-entry check. Elsewhere these are ordinary filename bytes.
+#[cfg(windows)]
+fn is_windows_unsafe_name(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    s.contains(':') || s.ends_with('.') || s.ends_with(' ')
 }
 
 /// Resolve `archive_path` inside `base`, rejecting path traversal attempts and
@@ -410,6 +428,27 @@ fn safe_dest(base: &Path, archive_path: &str) -> Result<PathBuf, PqfileError> {
                 if is_windows_device_name(c) {
                     return Err(bad_arg(&format!(
                         "archive entry '{archive_path}' contains a Windows reserved device name"
+                    )));
+                }
+                #[cfg(windows)]
+                if is_windows_unsafe_name(c) {
+                    return Err(bad_arg(&format!(
+                        "archive entry '{archive_path}' contains a ':' or a trailing dot or space, which Windows does not store as written"
+                    )));
+                }
+                // A drive prefix is only recognised at the start of a path,
+                // so on Windows "ok/C:x" yields Normal("C:x"), and pushing a
+                // prefixed path *replaces* `dest` instead of appending to it
+                // (escaping `base`; found by fuzz_archive_manifest). Accept
+                // a component only if it parses on its own as one plain name.
+                let mut alone = Path::new(c).components();
+                let plain = matches!(
+                    (alone.next(), alone.next()),
+                    (Some(std::path::Component::Normal(n)), None) if n == c
+                );
+                if !plain {
+                    return Err(bad_arg(&format!(
+                        "archive entry '{archive_path}' contains unsafe path component"
                     )));
                 }
                 dest.push(c);
@@ -521,6 +560,35 @@ fn io_err(e: io::Error) -> PqfileError {
     } else {
         PqfileError::Io(e)
     }
+}
+
+// ── Fuzzing entry points ──────────────────────────────────────────────────────
+// Compiled only under `cargo fuzz` (RUSTFLAGS --cfg fuzzing), so they never
+// appear in the published API. The manifest is only ever parsed from
+// authenticated plaintext, so going through a real encrypt/decrypt per exec
+// would spend nearly all fuzz time in ML-KEM and AEAD rather than in the
+// parser. These hand the parser raw bytes instead.
+
+/// Parses a manifest from the start of `data` and returns it together with
+/// how many bytes it consumed.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_read_manifest(data: &[u8]) -> Result<(Vec<ArchiveEntry>, usize), PqfileError> {
+    let mut rest = data;
+    let entries = read_manifest(&mut rest)?;
+    Ok((entries, data.len() - rest.len()))
+}
+
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_serialize_manifest(entries: &[ArchiveEntry]) -> Result<Vec<u8>, PqfileError> {
+    serialize_manifest(entries)
+}
+
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_safe_dest(base: &Path, archive_path: &str) -> Result<PathBuf, PqfileError> {
+    safe_dest(base, archive_path)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -757,13 +825,48 @@ mod tests {
     fn is_windows_device_name_detects_reserved_names() {
         use super::is_windows_device_name;
         use std::ffi::OsStr;
-        for name in &["CON", "NUL", "AUX", "PRN", "COM1", "COM9", "LPT1", "LPT9"] {
+        for name in &[
+            "CON",
+            "NUL",
+            "AUX",
+            "PRN",
+            "COM1",
+            "COM9",
+            "LPT1",
+            "LPT9",
+            "con",
+            "NUL.txt",
+            "NUL ",
+            "NUL .txt",
+            "CON:",
+            "AUX:foo",
+            "CONIN$",
+            "conout$.log",
+            "COM\u{b9}",
+            "LPT\u{b3}.dat",
+        ] {
             assert!(
                 is_windows_device_name(OsStr::new(name)),
                 "{name} should be detected"
             );
         }
-        for name in &["file.txt", "data", "COM0", "LPT0", "CONSOLE", "NULL"] {
+        for name in &[
+            "file.txt",
+            "data",
+            "COM0",
+            "LPT0",
+            "CONSOLE",
+            "NULL",
+            // Non-ASCII 4-byte names used to panic (split inside a char).
+            "ab\u{e9}",
+            "\u{e9}\u{e9}",
+            "CO\u{e9}",
+            "\u{1f600}",
+            "COM\u{b4}",
+            "COM10",
+            "LPT",
+            " NUL",
+        ] {
             assert!(
                 !is_windows_device_name(OsStr::new(name)),
                 "{name} should not be detected"
@@ -784,6 +887,73 @@ mod tests {
         // Normal names are still allowed.
         assert!(safe_dest(base, "normal.txt").is_ok());
         assert!(safe_dest(base, "subdir/file.dat").is_ok());
+    }
+
+    #[test]
+    fn safe_dest_windows_stream_and_trailing_dot_rules() {
+        use super::safe_dest;
+        use std::path::Path;
+        let base = Path::new("out-root");
+        for name in [
+            "report.txt:hidden",
+            "a/x.exe:Zone.Identifier",
+            "a.txt.",
+            "dir /f",
+            "a.txt ",
+        ] {
+            #[cfg(windows)]
+            assert!(
+                safe_dest(base, name).is_err(),
+                "{name:?} must be refused on Windows"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                safe_dest(base, name).is_ok(),
+                "{name:?} is an ordinary name off Windows"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_dest_never_escapes_via_a_drive_prefix_component() {
+        // On Windows "ok/C:x" parses as [Normal("ok"), Normal("C:x")], and
+        // pushing "C:x" used to replace the whole destination path.
+        use super::safe_dest;
+        use std::path::Path;
+        let base = Path::new("out-root");
+        for name in ["ok/C:evil", "ok/c:..", "a/b/Z:x/y", "ok/C:\u{e9}.."] {
+            if let Ok(dest) = safe_dest(base, name) {
+                assert!(
+                    dest.starts_with(base),
+                    "{name:?} resolved outside the root: {dest:?}"
+                );
+                #[cfg(windows)]
+                panic!("{name:?} must be refused on Windows, got {dest:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn extract_refuses_drive_prefix_entry_and_writes_only_inside() {
+        let tmp = tempdir().unwrap();
+        let (pub_pem, priv_pem) = keygen_bytes(768, None).unwrap();
+        let mut archive = Vec::new();
+        create_from_memory(
+            &pub_pem,
+            &[("ok/C:pqfile-escape-test".to_string(), b"x".to_vec())],
+            &mut archive,
+        )
+        .unwrap();
+        let out = tmp.path().join("out");
+        let result = extract(&priv_pem, archive.as_slice(), &out, None);
+        if cfg!(windows) {
+            assert!(result.is_err(), "drive-prefix entry must be refused");
+        } else {
+            // A colon is an ordinary file-name byte elsewhere.
+            for path in result.unwrap() {
+                assert!(path.starts_with(&out), "{path:?} escaped {out:?}");
+            }
+        }
     }
 
     #[test]

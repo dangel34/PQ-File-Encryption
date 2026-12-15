@@ -21,11 +21,11 @@
 /// ```
 use std::io::{self, Write};
 
-use chacha20poly1305::{aead::AeadInOut, ChaCha20Poly1305};
+use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::Zeroizing;
 
 use crate::error::PqfileError;
-use crate::format::{chunk_nonce, BASE_NONCE_LEN};
+use crate::format::{seal_chunk, BASE_NONCE_LEN};
 use crate::resume::{self, ResumeCheckpoint, ResumeHeaderInfo};
 use crate::secret::LockedSecret;
 
@@ -120,20 +120,18 @@ impl<W: Write> PqfWriter<W> {
 
     /// Encrypts the current buffer as a chunk with the given `is_last` flag.
     fn encrypt_chunk(&mut self, is_last: bool) -> io::Result<()> {
-        let cn = chunk_nonce(&self.base_nonce, self.counter);
-        let (aad_buf, aad_len) =
-            crate::format::make_chunk_aad(self.counter, is_last, &self.key_commitment);
-        let tag = self
-            .cipher
-            .encrypt_inout_detached(
-                cn.as_slice().try_into().expect("12-byte nonce"),
-                &aad_buf[..aad_len],
-                self.buf.as_mut_slice().into(),
-            )
-            .map_err(|_| io::Error::other("encryption failure"))?;
+        let tag = seal_chunk(
+            &self.cipher,
+            &self.base_nonce,
+            self.counter,
+            is_last,
+            &self.key_commitment,
+            self.buf.as_mut_slice(),
+        )
+        .map_err(|_| io::Error::other("encryption failure"))?;
         let inner = self.inner.as_mut().unwrap();
         inner.write_all(&self.buf)?;
-        inner.write_all(tag.as_ref())?;
+        inner.write_all(&tag)?;
         self.buf.clear();
         if !is_last {
             self.counter = self

@@ -1,24 +1,35 @@
 use crate::colors::{
     c_accent, c_bg, c_card, c_chrome, c_overlay, c_subtext, c_surface0, c_surface1, c_text,
 };
-use crate::theme::apply_theme;
+use crate::tabs::archive::ArchiveState;
+use crate::tabs::cert::CertState;
+use crate::tabs::decrypt::DecryptState;
+use crate::tabs::doctor::DoctorState;
+use crate::tabs::encrypt::EncryptState;
+use crate::tabs::keygen::KeygenState;
+use crate::tabs::keys::KeysState;
+use crate::tabs::sealed_sender::SealedSenderState;
+use crate::tabs::shamir::ShamirState;
+use crate::tabs::sign::SignState;
+use crate::tabs::signcrypt::SigncryptState;
 #[cfg(feature = "stego")]
-use crate::types::StegoSubTab;
+use crate::tabs::stego::StegoState;
+use crate::tabs::tools::{ClipboardState, KeyToolsState};
+use crate::theme::apply_theme;
 use crate::types::{
-    pem_variant_name, tab_label, ArchiveSubTab, BatchPending, CertSubTab, DecryptMode,
-    DecryptSubTab, EncryptMode, FileInput, KeygenAlgorithm, MultiFileEntry, OpStatus, PickedFile,
-    RecipientEntry, SealedSenderSubTab, SecondFactorMode, Settings, ShamirSubTab, SignSubTab,
-    SigncryptSubTab, Tab,
+    pem_variant_name, tab_label, BatchPending, FileInput, MultiFileEntry, OpStatus, PickedFile,
+    RecipientEntry, Settings, Tab,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::types::{
-    DecryptBatchJobHandle, EncryptJobHandle, KeyEntry, WatchLogEntry, WatchLogLevel,
-};
+use crate::types::{KeyEntry, WatchLogEntry, WatchLogLevel};
 use crate::widgets::{bullet, card, kv_row, section_label, tab_btn};
 use crate::APP_VERSION;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+#[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, Mutex};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
+#[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]
+use zeroize::Zeroizing;
 
 /// Handle to a running watchfolder thread.
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,12 +52,20 @@ pub(crate) struct QrModal {
 #[cfg(target_arch = "wasm32")]
 type DroppedFileRead = (Tab, String, Vec<u8>);
 
+/// Top-level application state. Each tab owns its own state struct, defined
+/// next to that tab's UI in `src/tabs/*.rs`; this struct only holds one
+/// field per tab plus the genuinely app-wide bits (settings, modals, toasts,
+/// recent-file lists, and the saved key list).
+#[derive(Default)]
 pub struct PqfileApp {
     pub(crate) tab: Tab,
     pub(crate) show_about: bool,
     pub(crate) show_legal: bool,
     pub(crate) help_modal_open: Option<Tab>,
     pub(crate) settings: Settings,
+    /// `PQFILE_PQC_REQUIRED`, read once at startup (desktop only). When set
+    /// it overrides `settings.pq_only` for the session; see `pq_policy.rs`.
+    pub(crate) pq_only_env: Option<bool>,
     pub(crate) app_icon: Option<egui::TextureHandle>,
     /// Passphrase for the audit signing key, if it's passphrase-protected.
     /// Deliberately *not* part of `Settings` - never persisted to disk,
@@ -54,47 +73,28 @@ pub struct PqfileApp {
     #[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]
     pub(crate) audit_key_passphrase: Zeroizing<String>,
 
-    pub(crate) keygen_passphrase: Zeroizing<String>,
-    pub(crate) keygen_passphrase_confirm: Zeroizing<String>,
-    pub(crate) keygen_use_passphrase: bool,
-    pub(crate) keygen_algorithm: KeygenAlgorithm,
-    pub(crate) keygen_status: OpStatus,
+    // ── Per-tab state ─────────────────────────────────────────────────────
+    pub(crate) keygen: KeygenState,
+    pub(crate) encrypt: EncryptState,
+    pub(crate) decrypt: DecryptState,
+    pub(crate) doctor: DoctorState,
+    pub(crate) sign: SignState,
+    pub(crate) signcrypt: SigncryptState,
+    pub(crate) sealed: SealedSenderState,
+    pub(crate) archive: ArchiveState,
+    pub(crate) shamir: ShamirState,
+    pub(crate) keys: KeysState,
+    pub(crate) key_tools: KeyToolsState,
+    pub(crate) cert: CertState,
+    #[cfg(feature = "stego")]
+    pub(crate) stego: StegoState,
+    pub(crate) clipboard: ClipboardState,
+    pub(crate) palette: crate::command_palette::PaletteState,
+    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
+    pub(crate) fido2_enroll: crate::tabs::fido2_ui::Fido2EnrollState,
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+    pub(crate) webauthn_enroll: crate::tabs::webauthn_ui::WebAuthnEnrollState,
 
-    /// Staging slot: files/drops land here, then poll_files promotes to encrypt_recipients.
-    pub(crate) encrypt_pubkey: FileInput,
-    pub(crate) encrypt_recipients: Vec<RecipientEntry>,
-    /// CA verifying key, consulted only when a staged recipient PEM turns out to be a
-    /// certificate (produced by the Keys tab's Issue Certificate panel or the CLI's
-    /// `issue-cert`). Unused otherwise.
-    pub(crate) encrypt_ca_key: FileInput,
-    /// CA-signed revocation list, consulted alongside `encrypt_ca_key` when set.
-    /// Optional: a staged certificate is accepted even without a matching entry.
-    pub(crate) encrypt_ca_revocations: FileInput,
-    /// Surfaces certificate resolution failures (missing/wrong CA key, expired
-    /// certificate, wrong allowed-use) from `promote_staged_pubkey`, distinct from any
-    /// per-file encrypt status.
-    pub(crate) encrypt_recipient_error: OpStatus,
-    pub(crate) encrypt_files: Vec<MultiFileEntry>,
-    pub(crate) encrypt_batch_pending: BatchPending,
-    /// Public-key recipients, or a v10 passphrase-only file with no key pair.
-    pub(crate) encrypt_mode: EncryptMode,
-    pub(crate) encrypt_passphrase: Zeroizing<String>,
-    pub(crate) encrypt_passphrase_confirm: Zeroizing<String>,
-    pub(crate) encrypt_passphrase_visible: bool,
-    /// Which v10 second factor (if any) accompanies the passphrase.
-    pub(crate) encrypt_second_factor: SecondFactorMode,
-    pub(crate) encrypt_keyfile: FileInput,
-    pub(crate) encrypt_fido2_enrollment: FileInput,
-    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-    pub(crate) encrypt_fido2_pin: Zeroizing<String>,
-    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-    pub(crate) fido2_enroll_pin: Zeroizing<String>,
-    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-    pub(crate) fido2_enroll_use_pin: bool,
-    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-    pub(crate) fido2_enroll_status: OpStatus,
-    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-    pub(crate) fido2_enroll_pending: Option<crate::types::Fido2Pending<()>>,
     #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
     pub(crate) update_check_status: Option<Result<crate::update_check::UpdateInfo, String>>,
     #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
@@ -103,319 +103,15 @@ pub struct PqfileApp {
     /// fired, so it only ever runs once per launch.
     #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
     pub(crate) update_check_auto_fired: bool,
-    /// WebAuthn passkey enrollment file (wasm32 only feature, but the field
-    /// itself is unconditional for code-sharing, mirroring
-    /// `encrypt_fido2_enrollment`'s shape).
-    pub(crate) encrypt_webauthn_enrollment: FileInput,
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) webauthn_enroll_status: OpStatus,
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) webauthn_enroll_pending:
-        Option<crate::types::WebAuthnPending<crate::webauthn::Enrollment>>,
-    /// Outstanding async PRF derivation for an in-progress encrypt batch; its
-    /// presence (independent of `encrypt_wasm_queue`) is what puts the tab in
-    /// the "waiting for passkey" state before the queue starts.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) encrypt_webauthn_derive_pending:
-        Option<crate::types::WebAuthnPending<Zeroizing<[u8; 32]>>>,
-    /// Passphrase to resume encrypting with once `encrypt_webauthn_derive_pending`
-    /// resolves; `EncryptTarget::Passphrase` was already destructured by the
-    /// time the async call was kicked off, so this isn't otherwise recoverable.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) encrypt_webauthn_resume: Option<Zeroizing<String>>,
-    /// Pad recipient count to the next power of two with random dummy slots (v9 format).
-    pub(crate) encrypt_pad_recipients: bool,
-    /// Pad plaintext length to a Padmé bucket before encrypting (hides exact file size).
-    pub(crate) encrypt_pad: bool,
-    /// Omit the .pqf magic, version byte, and KEM variant field entirely (single recipient only).
-    pub(crate) encrypt_stealth: bool,
-    /// Write a Reed-Solomon forward-error-correction sidecar alongside the
-    /// output, protecting against cold-storage bit rot (not tampering, which
-    /// AEAD authentication already covers).
-    #[cfg(feature = "fec")]
-    pub(crate) encrypt_fec: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) encrypt_compress: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) encrypt_compress_level: i32,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) encrypt_job: Option<EncryptJobHandle>,
 
-    // WASM frame-by-frame encrypt queue (replaces the background thread).
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) encrypt_wasm_queue: Vec<(usize, String, Vec<u8>)>,
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) encrypt_wasm_target: Option<crate::tabs::encrypt::ResolvedEncryptTarget>,
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) encrypt_wasm_done: usize,
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) encrypt_wasm_total: usize,
     #[cfg(target_arch = "wasm32")]
     loader_hidden: bool,
-
     /// Drag-and-drop reads finished by an in-flight `bytes_async()` task
     /// (egui 0.36's `DroppedFile` trait made web reads asynchronous, unlike
     /// the eagerly-populated bytes native gets from `file.bytes()`), drained
     /// and routed by `handle_dropped_files` on the next frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) dropped_files_pending: Arc<Mutex<Vec<DroppedFileRead>>>,
-
-    pub(crate) decrypt_privkey: FileInput,
-    pub(crate) decrypt_files: Vec<MultiFileEntry>,
-    pub(crate) decrypt_batch_pending: BatchPending,
-    /// Passphrase unlocking `decrypt_privkey` itself, when that key is passphrase-encrypted.
-    /// Unrelated to `decrypt_v10_passphrase` below (v10 has no key pair at all).
-    pub(crate) decrypt_passphrase: Zeroizing<String>,
-    /// A private key, or a v10 passphrase-only file with no key pair.
-    pub(crate) decrypt_mode: DecryptMode,
-    pub(crate) decrypt_v10_passphrase: Zeroizing<String>,
-    pub(crate) decrypt_second_factor: SecondFactorMode,
-    pub(crate) decrypt_keyfile: FileInput,
-    pub(crate) decrypt_fido2_enrollment: FileInput,
-    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-    pub(crate) decrypt_fido2_pin: Zeroizing<String>,
-    pub(crate) decrypt_webauthn_enrollment: FileInput,
-    /// Outstanding async PRF derivation for an in-progress decrypt batch, the
-    /// decrypt-side analogue of `encrypt_webauthn_derive_pending`. No resume
-    /// field needed: `decrypt_v10_passphrase`/`decrypt_stealth` are untouched
-    /// in `self` and just re-read once this resolves.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) decrypt_webauthn_derive_pending:
-        Option<crate::types::WebAuthnPending<Zeroizing<[u8; 32]>>>,
-    /// File(s) were written with Encrypt tab's Stealth mode (no magic bytes to auto-detect).
-    pub(crate) decrypt_stealth: bool,
-    pub(crate) decrypt_status: OpStatus,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) decrypt_batch_job: Option<DecryptBatchJobHandle>,
-
-    // ── Inspect tab (key/file health check) ──────────────────────────────
-    pub(crate) doctor_file: FileInput,
-    pub(crate) doctor_passphrase: Zeroizing<String>,
-    pub(crate) doctor_result: Vec<crate::tabs::doctor::DoctorRow>,
-    pub(crate) doctor_status: OpStatus,
-
-    // ── Sign tab ──────────────────────────────────────────────────────────
-    pub(crate) sign_sk: FileInput,
-    pub(crate) sign_sk_passphrase: Zeroizing<String>,
-    pub(crate) sign_sk_passphrase_visible: bool,
-    pub(crate) sign_input_file: FileInput,
-    pub(crate) sign_status: OpStatus,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) sign_sig_output_path: Option<String>,
-    pub(crate) sign_vk: FileInput,
-    pub(crate) sign_verify_file: FileInput,
-    pub(crate) sign_sig_file: FileInput,
-    pub(crate) sign_verify_status: OpStatus,
-
-    // ── Signcrypt tab ─────────────────────────────────────────────────────
-    pub(crate) signcrypt_sk: FileInput,
-    pub(crate) signcrypt_sk_passphrase: Zeroizing<String>,
-    pub(crate) signcrypt_sk_passphrase_visible: bool,
-    pub(crate) signcrypt_pubkey: FileInput,
-    pub(crate) signcrypt_input: FileInput,
-    pub(crate) signcrypt_status: OpStatus,
-    pub(crate) signdecrypt_privkey: FileInput,
-    pub(crate) signdecrypt_privkey_passphrase: Zeroizing<String>,
-    pub(crate) signdecrypt_privkey_passphrase_visible: bool,
-    pub(crate) signdecrypt_vk: FileInput,
-    pub(crate) signdecrypt_input: FileInput,
-    pub(crate) signdecrypt_status: OpStatus,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) signdecrypt_output_path: Option<String>,
-
-    // ── Archive tab ───────────────────────────────────────────────────────
-    pub(crate) archive_pubkey: FileInput,
-    pub(crate) archive_files: Vec<MultiFileEntry>,
-    pub(crate) archive_batch_pending: BatchPending,
-    pub(crate) archive_status: OpStatus,
-    pub(crate) extract_privkey: FileInput,
-    pub(crate) extract_privkey_passphrase: Zeroizing<String>,
-    pub(crate) extract_privkey_passphrase_visible: bool,
-    pub(crate) extract_input: FileInput,
-    pub(crate) extract_list_only: bool,
-    pub(crate) extract_status: OpStatus,
-    pub(crate) extract_result: String,
-
-    // ── Shamir tab ────────────────────────────────────────────────────────
-    pub(crate) shamir_split_privkey: FileInput,
-    pub(crate) shamir_split_passphrase: Zeroizing<String>,
-    pub(crate) shamir_split_passphrase_visible: bool,
-    pub(crate) shamir_split_threshold: u8,
-    pub(crate) shamir_split_shares: u8,
-    pub(crate) shamir_split_status: OpStatus,
-    pub(crate) shamir_shares: Vec<MultiFileEntry>,
-    pub(crate) shamir_shares_pending: BatchPending,
-    pub(crate) shamir_reconstruct_status: OpStatus,
-
-    // ── Keygen hardware key fields ────────────────────────────────────────
-    pub(crate) keygen_use_hardware: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) keygen_hardware_label: String,
-
-    // ── Tools tab (Revoke + Rekey + Repassphrase) ─────────────────────────
-    // The Change Passphrase and Revoke Key sections are native-only (they
-    // live behind the Keys tab's native show fn), so their state is dead
-    // code on wasm; `revoke_pubkey` stays un-annotated because the shared
-    // poll/pending machinery reads it on every target.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_key: FileInput,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_old_passphrase: Zeroizing<String>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_old_passphrase_visible: bool,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_new_passphrase: Zeroizing<String>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_new_passphrase_confirm: Zeroizing<String>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_new_passphrase_visible: bool,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_from_legacy: bool,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) repassphrase_status: OpStatus,
-
-    // Export to age (Keys tab, native only like the sections above).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) age_export_key: FileInput,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) age_export_passphrase: Zeroizing<String>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) age_export_passphrase_visible: bool,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) age_export_status: OpStatus,
-
-    pub(crate) revoke_pubkey: FileInput,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) revoke_reason: String,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) revoke_status: OpStatus,
-
-    // ── Keys tab: Issue / Verify / Revoke Certificate panel ─────────────────
-    pub(crate) cert_sub_tab: CertSubTab,
-    pub(crate) cert_issue_ca_key: FileInput,
-    pub(crate) cert_issue_ca_passphrase: Zeroizing<String>,
-    pub(crate) cert_issue_ca_passphrase_visible: bool,
-    pub(crate) cert_issue_subject_key: FileInput,
-    pub(crate) cert_issue_label: String,
-    pub(crate) cert_issue_valid_days: u32,
-    pub(crate) cert_issue_allow_encrypt: bool,
-    pub(crate) cert_issue_allow_sign: bool,
-    pub(crate) cert_issue_status: OpStatus,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) cert_issue_output_path: Option<String>,
-    pub(crate) cert_verify_ca_vk: FileInput,
-    pub(crate) cert_verify_cert: FileInput,
-    /// Optional: when loaded, `do_verify_cert` also checks the certificate
-    /// against this CA-signed revocation list.
-    pub(crate) cert_verify_revocations: FileInput,
-    pub(crate) cert_verify_status: OpStatus,
-    pub(crate) cert_verify_result: Option<pqfile::cert::Certificate>,
-    pub(crate) cert_revoke_ca_key: FileInput,
-    pub(crate) cert_revoke_ca_passphrase: Zeroizing<String>,
-    pub(crate) cert_revoke_ca_passphrase_visible: bool,
-    pub(crate) cert_revoke_cert: FileInput,
-    /// Optional: entries carry forward into the newly signed list when loaded.
-    pub(crate) cert_revoke_existing: FileInput,
-    pub(crate) cert_revoke_reason: String,
-    pub(crate) cert_revoke_status: OpStatus,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) cert_revoke_output_path: Option<String>,
-
-    // ── Sealed Sender tab: Identity keygen + Seal + Unseal ──────────────────
-    pub(crate) sealed_sender_sub_tab: SealedSenderSubTab,
-    pub(crate) identity_keygen_use_passphrase: bool,
-    pub(crate) identity_keygen_passphrase: Zeroizing<String>,
-    pub(crate) identity_keygen_passphrase_confirm: Zeroizing<String>,
-    pub(crate) identity_keygen_status: OpStatus,
-    pub(crate) seal_sender_identity_key: FileInput,
-    pub(crate) seal_sender_identity_passphrase: Zeroizing<String>,
-    pub(crate) seal_sender_identity_passphrase_visible: bool,
-    pub(crate) seal_recipient_identity_pubkey: FileInput,
-    pub(crate) seal_recipient_pubkey: FileInput,
-    pub(crate) seal_input: FileInput,
-    pub(crate) seal_status: OpStatus,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) seal_output_path: Option<String>,
-    pub(crate) unseal_privkey: FileInput,
-    pub(crate) unseal_privkey_passphrase: Zeroizing<String>,
-    pub(crate) unseal_privkey_passphrase_visible: bool,
-    pub(crate) unseal_identity_key: FileInput,
-    pub(crate) unseal_identity_passphrase: Zeroizing<String>,
-    pub(crate) unseal_identity_passphrase_visible: bool,
-    pub(crate) unseal_sender_identity_pubkey: FileInput,
-    pub(crate) unseal_input: FileInput,
-    pub(crate) unseal_status: OpStatus,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) unseal_output_path: Option<String>,
-
-    // ── Keys tab: Steganographic Key Backup panel (Bury / Exhume) ───────────
-    #[cfg(feature = "stego")]
-    pub(crate) stego_sub_tab: StegoSubTab,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_bury_cover: FileInput,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_bury_payload: FileInput,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_bury_passphrase: Zeroizing<String>,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_bury_passphrase_confirm: Zeroizing<String>,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_bury_passphrase_visible: bool,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_bury_status: OpStatus,
-    #[cfg(feature = "stego")]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) stego_bury_output_path: Option<String>,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_exhume_image: FileInput,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_exhume_filename: String,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_exhume_passphrase: Zeroizing<String>,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_exhume_passphrase_visible: bool,
-    #[cfg(feature = "stego")]
-    pub(crate) stego_exhume_status: OpStatus,
-    #[cfg(feature = "stego")]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) stego_exhume_output_path: Option<String>,
-
-    pub(crate) rekey_privkey: FileInput,
-    pub(crate) rekey_privkey_passphrase: Zeroizing<String>,
-    pub(crate) rekey_privkey_passphrase_visible: bool,
-    pub(crate) rekey_new_pubkey: FileInput,
-    pub(crate) rekey_input: FileInput,
-    pub(crate) rekey_status: OpStatus,
-
-    pub(crate) add_recipient_privkey: FileInput,
-    pub(crate) add_recipient_privkey_passphrase: Zeroizing<String>,
-    pub(crate) add_recipient_privkey_passphrase_visible: bool,
-    pub(crate) add_recipient_new_pubkey: FileInput,
-    pub(crate) add_recipient_input: FileInput,
-    pub(crate) add_recipient_status: OpStatus,
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) keys: Vec<KeyEntry>,
-
-    /// WASM-only: public keys persisted via localStorage. Each entry is (label, pem).
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) wasm_saved_pubkeys: Vec<(String, String)>,
-
-    // ── Sub-tab selection ─────────────────────────────────────────────────
-    pub(crate) decrypt_sub_tab: DecryptSubTab,
-    pub(crate) sign_sub_tab: SignSubTab,
-    pub(crate) signcrypt_sub_tab: SigncryptSubTab,
-    pub(crate) archive_sub_tab: ArchiveSubTab,
-    pub(crate) shamir_sub_tab: ShamirSubTab,
-
-    // ── Batch operation summaries ─────────────────────────────────────────
-    pub(crate) encrypt_batch_summary: Option<OpStatus>,
-    pub(crate) decrypt_batch_summary: Option<OpStatus>,
-
-    // ── Key expiry fields (keygen tab) ────────────────────────────────────
-    pub(crate) keygen_use_expiry: bool,
-    pub(crate) keygen_expiry_date: String,
-    pub(crate) keygen_expiry_picker: jiff::civil::Date,
 
     // ── Recent file paths per operation (native only, last 5) ─────────────
     #[cfg(not(target_arch = "wasm32"))]
@@ -427,355 +123,13 @@ pub struct PqfileApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) recent_pubkeys: Vec<String>,
 
-    // ── Watchfolder state (native only) ──────────────────────────────────
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) watch_dir: String,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) watch_active: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) watch_handle: Option<WatchHandle>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) watch_log: Vec<WatchLogEntry>,
-
     // ── QR code modal ────────────────────────────────────────────────────
     /// When Some, a QR window is open showing the encoded PEM data.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) qr_modal: Option<QrModal>,
 
-    // ── Clipboard encrypt / decrypt (Tools tab) ───────────────────────────
-    pub(crate) clipboard_plain: Zeroizing<String>,
-    pub(crate) clipboard_cipher: String,
-    pub(crate) clipboard_pubkey: FileInput,
-    pub(crate) clipboard_privkey: FileInput,
-    pub(crate) clipboard_passphrase: Zeroizing<String>,
-    pub(crate) clipboard_passphrase_visible: bool,
-    pub(crate) clipboard_enc_status: OpStatus,
-    pub(crate) clipboard_dec_status: OpStatus,
-    /// Unix-seconds timestamp of the last clipboard encrypt/decrypt operation;
-    /// used for the auto-clear timer. Wall-clock (`current_unix_secs`) rather
-    /// than `std::time::Instant`: `Instant::now()` panics on
-    /// `wasm32-unknown-unknown` the same way `SystemTime::now()` does, and a
-    /// short client-side auto-clear timer has no need for a monotonic clock.
-    pub(crate) clipboard_last_used: Option<u64>,
-
     // ── Toast notifications ───────────────────────────────────────────────
     pub(crate) toasts: crate::toast::Toasts,
-
-    // ── Command palette (Ctrl/Cmd+K) ──────────────────────────────────────
-    pub(crate) command_palette_open: bool,
-    pub(crate) command_palette_query: String,
-    pub(crate) command_palette_selected: usize,
-    /// Set when the palette opens; consumed (and cleared) the next frame to
-    /// focus the search box exactly once, rather than every frame.
-    pub(crate) command_palette_focus_pending: bool,
-
-    // ── Keys tab search/sort (native only) ────────────────────────────────
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) keys_filter: String,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) keys_sort: crate::types::KeySortOrder,
-}
-
-impl Default for PqfileApp {
-    fn default() -> Self {
-        Self {
-            tab: Tab::Keygen,
-            show_about: false,
-            show_legal: false,
-            help_modal_open: None,
-            settings: Settings::default(),
-            app_icon: None,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]
-            audit_key_passphrase: Zeroizing::new(String::new()),
-            keygen_passphrase: Zeroizing::new(String::new()),
-            keygen_passphrase_confirm: Zeroizing::new(String::new()),
-            keygen_use_passphrase: false,
-            keygen_algorithm: KeygenAlgorithm::default(),
-            keygen_status: OpStatus::None,
-            encrypt_pubkey: FileInput::default(),
-            encrypt_recipients: Vec::new(),
-            encrypt_ca_key: FileInput::default(),
-            encrypt_ca_revocations: FileInput::default(),
-            encrypt_recipient_error: OpStatus::None,
-            encrypt_files: Vec::new(),
-            encrypt_batch_pending: Arc::new(Mutex::new(None)),
-            encrypt_mode: EncryptMode::default(),
-            encrypt_passphrase: Zeroizing::new(String::new()),
-            encrypt_passphrase_confirm: Zeroizing::new(String::new()),
-            encrypt_passphrase_visible: false,
-            encrypt_second_factor: SecondFactorMode::default(),
-            encrypt_keyfile: FileInput::default(),
-            encrypt_fido2_enrollment: FileInput::default(),
-            #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-            encrypt_fido2_pin: Zeroizing::new(String::new()),
-            #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-            fido2_enroll_pin: Zeroizing::new(String::new()),
-            #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-            fido2_enroll_use_pin: false,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-            fido2_enroll_status: OpStatus::None,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-            fido2_enroll_pending: None,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
-            update_check_status: None,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
-            update_check_pending: None,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
-            update_check_auto_fired: false,
-            encrypt_webauthn_enrollment: FileInput::default(),
-            #[cfg(target_arch = "wasm32")]
-            webauthn_enroll_status: OpStatus::None,
-            #[cfg(target_arch = "wasm32")]
-            webauthn_enroll_pending: None,
-            #[cfg(target_arch = "wasm32")]
-            encrypt_webauthn_derive_pending: None,
-            #[cfg(target_arch = "wasm32")]
-            encrypt_webauthn_resume: None,
-            encrypt_pad_recipients: false,
-            encrypt_pad: false,
-            encrypt_stealth: false,
-            #[cfg(feature = "fec")]
-            encrypt_fec: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            encrypt_compress: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            encrypt_compress_level: 3,
-            #[cfg(not(target_arch = "wasm32"))]
-            encrypt_job: None,
-            decrypt_privkey: FileInput::default(),
-            decrypt_files: Vec::new(),
-            decrypt_batch_pending: Arc::new(Mutex::new(None)),
-            decrypt_passphrase: Zeroizing::new(String::new()),
-            decrypt_mode: DecryptMode::default(),
-            decrypt_v10_passphrase: Zeroizing::new(String::new()),
-            decrypt_second_factor: SecondFactorMode::default(),
-            decrypt_keyfile: FileInput::default(),
-            decrypt_fido2_enrollment: FileInput::default(),
-            #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-            decrypt_fido2_pin: Zeroizing::new(String::new()),
-            decrypt_webauthn_enrollment: FileInput::default(),
-            #[cfg(target_arch = "wasm32")]
-            decrypt_webauthn_derive_pending: None,
-            decrypt_stealth: false,
-            decrypt_status: OpStatus::None,
-            #[cfg(not(target_arch = "wasm32"))]
-            decrypt_batch_job: None,
-            doctor_file: FileInput::default(),
-            doctor_passphrase: Zeroizing::new(String::new()),
-            doctor_result: Vec::new(),
-            doctor_status: OpStatus::None,
-            sign_sk: FileInput::default(),
-            sign_sk_passphrase: Zeroizing::new(String::new()),
-            sign_sk_passphrase_visible: false,
-            sign_input_file: FileInput::default(),
-            sign_status: OpStatus::None,
-            sign_sig_output_path: None,
-            sign_vk: FileInput::default(),
-            sign_verify_file: FileInput::default(),
-            sign_sig_file: FileInput::default(),
-            sign_verify_status: OpStatus::None,
-            signcrypt_sk: FileInput::default(),
-            signcrypt_sk_passphrase: Zeroizing::new(String::new()),
-            signcrypt_sk_passphrase_visible: false,
-            signcrypt_pubkey: FileInput::default(),
-            signcrypt_input: FileInput::default(),
-            signcrypt_status: OpStatus::None,
-            signdecrypt_privkey: FileInput::default(),
-            signdecrypt_privkey_passphrase: Zeroizing::new(String::new()),
-            signdecrypt_privkey_passphrase_visible: false,
-            signdecrypt_vk: FileInput::default(),
-            signdecrypt_input: FileInput::default(),
-            signdecrypt_status: OpStatus::None,
-            signdecrypt_output_path: None,
-            archive_pubkey: FileInput::default(),
-            archive_files: Vec::new(),
-            archive_batch_pending: Arc::new(Mutex::new(None)),
-            archive_status: OpStatus::None,
-            extract_privkey: FileInput::default(),
-            extract_privkey_passphrase: Zeroizing::new(String::new()),
-            extract_privkey_passphrase_visible: false,
-            extract_input: FileInput::default(),
-            extract_list_only: false,
-            extract_status: OpStatus::None,
-            extract_result: String::new(),
-            shamir_split_privkey: FileInput::default(),
-            shamir_split_passphrase: Zeroizing::new(String::new()),
-            shamir_split_passphrase_visible: false,
-            shamir_split_threshold: 2,
-            shamir_split_shares: 3,
-            shamir_split_status: OpStatus::None,
-            shamir_shares: Vec::new(),
-            shamir_shares_pending: Arc::new(Mutex::new(None)),
-            shamir_reconstruct_status: OpStatus::None,
-            keygen_use_hardware: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            keygen_hardware_label: String::new(),
-            repassphrase_key: FileInput::default(),
-            repassphrase_old_passphrase: Zeroizing::new(String::new()),
-            repassphrase_old_passphrase_visible: false,
-            repassphrase_new_passphrase: Zeroizing::new(String::new()),
-            repassphrase_new_passphrase_confirm: Zeroizing::new(String::new()),
-            repassphrase_new_passphrase_visible: false,
-            repassphrase_from_legacy: bool::default(),
-            repassphrase_status: OpStatus::None,
-            age_export_key: FileInput::default(),
-            age_export_passphrase: Zeroizing::new(String::new()),
-            age_export_passphrase_visible: false,
-            age_export_status: OpStatus::None,
-            revoke_pubkey: FileInput::default(),
-            revoke_reason: String::new(),
-            revoke_status: OpStatus::None,
-            cert_sub_tab: CertSubTab::default(),
-            cert_issue_ca_key: FileInput::default(),
-            cert_issue_ca_passphrase: Zeroizing::new(String::new()),
-            cert_issue_ca_passphrase_visible: false,
-            cert_issue_subject_key: FileInput::default(),
-            cert_issue_label: String::new(),
-            cert_issue_valid_days: 365,
-            cert_issue_allow_encrypt: false,
-            cert_issue_allow_sign: false,
-            cert_issue_status: OpStatus::None,
-            cert_issue_output_path: None,
-            cert_verify_ca_vk: FileInput::default(),
-            cert_verify_cert: FileInput::default(),
-            cert_verify_revocations: FileInput::default(),
-            cert_verify_status: OpStatus::None,
-            cert_verify_result: None,
-            cert_revoke_ca_key: FileInput::default(),
-            cert_revoke_ca_passphrase: Zeroizing::new(String::new()),
-            cert_revoke_ca_passphrase_visible: false,
-            cert_revoke_cert: FileInput::default(),
-            cert_revoke_existing: FileInput::default(),
-            cert_revoke_reason: String::new(),
-            cert_revoke_status: OpStatus::None,
-            cert_revoke_output_path: None,
-            sealed_sender_sub_tab: SealedSenderSubTab::default(),
-            identity_keygen_use_passphrase: false,
-            identity_keygen_passphrase: Zeroizing::new(String::new()),
-            identity_keygen_passphrase_confirm: Zeroizing::new(String::new()),
-            identity_keygen_status: OpStatus::None,
-            seal_sender_identity_key: FileInput::default(),
-            seal_sender_identity_passphrase: Zeroizing::new(String::new()),
-            seal_sender_identity_passphrase_visible: false,
-            seal_recipient_identity_pubkey: FileInput::default(),
-            seal_recipient_pubkey: FileInput::default(),
-            seal_input: FileInput::default(),
-            seal_status: OpStatus::None,
-            seal_output_path: None,
-            unseal_privkey: FileInput::default(),
-            unseal_privkey_passphrase: Zeroizing::new(String::new()),
-            unseal_privkey_passphrase_visible: false,
-            unseal_identity_key: FileInput::default(),
-            unseal_identity_passphrase: Zeroizing::new(String::new()),
-            unseal_identity_passphrase_visible: false,
-            unseal_sender_identity_pubkey: FileInput::default(),
-            unseal_input: FileInput::default(),
-            unseal_status: OpStatus::None,
-            unseal_output_path: None,
-            #[cfg(feature = "stego")]
-            stego_sub_tab: StegoSubTab::default(),
-            #[cfg(feature = "stego")]
-            stego_bury_cover: FileInput::default(),
-            #[cfg(feature = "stego")]
-            stego_bury_payload: FileInput::default(),
-            #[cfg(feature = "stego")]
-            stego_bury_passphrase: Zeroizing::new(String::new()),
-            #[cfg(feature = "stego")]
-            stego_bury_passphrase_confirm: Zeroizing::new(String::new()),
-            #[cfg(feature = "stego")]
-            stego_bury_passphrase_visible: false,
-            #[cfg(feature = "stego")]
-            stego_bury_status: OpStatus::None,
-            #[cfg(feature = "stego")]
-            stego_bury_output_path: None,
-            #[cfg(feature = "stego")]
-            stego_exhume_image: FileInput::default(),
-            #[cfg(feature = "stego")]
-            stego_exhume_filename: "recovered".to_owned(),
-            #[cfg(feature = "stego")]
-            stego_exhume_passphrase: Zeroizing::new(String::new()),
-            #[cfg(feature = "stego")]
-            stego_exhume_passphrase_visible: false,
-            #[cfg(feature = "stego")]
-            stego_exhume_status: OpStatus::None,
-            #[cfg(feature = "stego")]
-            stego_exhume_output_path: None,
-            rekey_privkey: FileInput::default(),
-            rekey_privkey_passphrase: Zeroizing::new(String::new()),
-            rekey_privkey_passphrase_visible: false,
-            rekey_new_pubkey: FileInput::default(),
-            rekey_input: FileInput::default(),
-            rekey_status: OpStatus::None,
-            add_recipient_privkey: FileInput::default(),
-            add_recipient_privkey_passphrase: Zeroizing::new(String::new()),
-            add_recipient_privkey_passphrase_visible: false,
-            add_recipient_new_pubkey: FileInput::default(),
-            add_recipient_input: FileInput::default(),
-            add_recipient_status: OpStatus::None,
-            #[cfg(not(target_arch = "wasm32"))]
-            keys: Vec::new(),
-            decrypt_sub_tab: DecryptSubTab::default(),
-            sign_sub_tab: SignSubTab::default(),
-            signcrypt_sub_tab: SigncryptSubTab::default(),
-            archive_sub_tab: ArchiveSubTab::default(),
-            shamir_sub_tab: ShamirSubTab::default(),
-            encrypt_batch_summary: None,
-            decrypt_batch_summary: None,
-            keygen_use_expiry: false,
-            keygen_expiry_date: String::new(),
-            keygen_expiry_picker: crate::types::today_date(),
-            #[cfg(not(target_arch = "wasm32"))]
-            watch_dir: String::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            watch_active: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            watch_handle: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            watch_log: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_encrypt_files: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_decrypt_files: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_privkeys: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_pubkeys: Vec::new(),
-            clipboard_plain: Zeroizing::new(String::new()),
-            clipboard_cipher: String::new(),
-            clipboard_pubkey: FileInput::default(),
-            clipboard_privkey: FileInput::default(),
-            clipboard_passphrase: Zeroizing::new(String::new()),
-            clipboard_passphrase_visible: false,
-            clipboard_enc_status: OpStatus::None,
-            clipboard_dec_status: OpStatus::None,
-            clipboard_last_used: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            qr_modal: None,
-            #[cfg(target_arch = "wasm32")]
-            encrypt_wasm_queue: Vec::new(),
-            #[cfg(target_arch = "wasm32")]
-            encrypt_wasm_target: None,
-            #[cfg(target_arch = "wasm32")]
-            encrypt_wasm_done: 0,
-            #[cfg(target_arch = "wasm32")]
-            encrypt_wasm_total: 0,
-            #[cfg(target_arch = "wasm32")]
-            loader_hidden: false,
-            #[cfg(target_arch = "wasm32")]
-            dropped_files_pending: Arc::new(Mutex::new(Vec::new())),
-            #[cfg(target_arch = "wasm32")]
-            wasm_saved_pubkeys: Vec::new(),
-            toasts: crate::toast::Toasts::default(),
-            command_palette_open: false,
-            command_palette_query: String::new(),
-            command_palette_selected: 0,
-            command_palette_focus_pending: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            keys_filter: String::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            keys_sort: crate::types::KeySortOrder::default(),
-        }
-    }
 }
 
 impl PqfileApp {
@@ -788,25 +142,6 @@ impl PqfileApp {
         );
         apply_theme(&cc.egui_ctx, settings.dark_mode);
         cc.egui_ctx.set_zoom_factor(settings.ui_scale);
-        #[cfg(not(target_arch = "wasm32"))]
-        let keys = cc.storage.map(load_keys).unwrap_or_default();
-        #[cfg(target_arch = "wasm32")]
-        let wasm_saved_pubkeys = cc.storage.map(load_wasm_pubkeys).unwrap_or_default();
-        // Read URL hash on startup to select the initial tab (e.g. "/#encrypt").
-        #[cfg(target_arch = "wasm32")]
-        let initial_tab_from_hash: Option<Tab> = web_sys::window()
-            .and_then(|w| w.location().hash().ok())
-            .and_then(|h| tab_from_hash(&h));
-        #[cfg(not(target_arch = "wasm32"))]
-        let (recent_encrypt_files, recent_decrypt_files, recent_privkeys, recent_pubkeys) = {
-            let s = cc.storage;
-            (
-                s.map(|s| load_recent(s, "recent_enc")).unwrap_or_default(),
-                s.map(|s| load_recent(s, "recent_dec")).unwrap_or_default(),
-                s.map(|s| load_recent(s, "recent_priv")).unwrap_or_default(),
-                s.map(|s| load_recent(s, "recent_pub")).unwrap_or_default(),
-            )
-        };
         let app_icon = image::load_from_memory(include_bytes!("../icon.png"))
             .ok()
             .map(|img| {
@@ -821,53 +156,57 @@ impl PqfileApp {
                     egui::TextureOptions::LINEAR,
                 )
             });
-        let default_algorithm = settings.default_algorithm;
+        let mut app = Self {
+            pq_only_env: crate::pq_policy::env_override(),
+            app_icon,
+            ..Default::default()
+        };
+        app.keygen.algorithm = settings.default_algorithm;
+        if let Some(s) = cc.storage {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                app.keys.entries = load_keys(s);
+                app.recent_encrypt_files = load_recent(s, "recent_enc");
+                app.recent_decrypt_files = load_recent(s, "recent_dec");
+                app.recent_privkeys = load_recent(s, "recent_priv");
+                app.recent_pubkeys = load_recent(s, "recent_pub");
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                app.keys.wasm_saved_pubkeys = load_wasm_pubkeys(s);
+            }
+        }
         // Returning users land back where they left off; a brand-new install
         // (no saved keys yet) always starts on Keygen since there's nothing
-        // to encrypt/decrypt with until a key pair exists.
+        // to encrypt/decrypt with until a key pair exists. On the web, a URL
+        // hash (e.g. "/#encrypt") wins over both.
         #[cfg(target_arch = "wasm32")]
-        let initial_tab = initial_tab_from_hash.unwrap_or(if wasm_saved_pubkeys.is_empty() {
+        let (no_saved_keys, initial_tab_from_hash) = (
+            app.keys.wasm_saved_pubkeys.is_empty(),
+            web_sys::window()
+                .and_then(|w| w.location().hash().ok())
+                .and_then(|h| tab_from_hash(&h)),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let (no_saved_keys, initial_tab_from_hash) = (app.keys.entries.is_empty(), None);
+        app.tab = initial_tab_from_hash.unwrap_or(if no_saved_keys {
             Tab::Keygen
         } else {
             settings.last_tab
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        let initial_tab = if keys.is_empty() {
-            Tab::Keygen
-        } else {
-            settings.last_tab
-        };
-        Self {
-            tab: initial_tab,
-            settings,
-            app_icon,
-            keygen_algorithm: default_algorithm,
-            #[cfg(not(target_arch = "wasm32"))]
-            keys,
-            #[cfg(target_arch = "wasm32")]
-            wasm_saved_pubkeys,
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_encrypt_files,
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_decrypt_files,
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_privkeys,
-            #[cfg(not(target_arch = "wasm32"))]
-            recent_pubkeys,
-            ..Default::default()
-        }
+        app.settings = settings;
+        app
     }
 }
-
 // ── Frame ──────────────────────────────────────────────────────────────────
 
 impl eframe::App for PqfileApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.settings.save(storage);
         #[cfg(not(target_arch = "wasm32"))]
-        save_keys(&self.keys, storage);
+        save_keys(&self.keys.entries, storage);
         #[cfg(target_arch = "wasm32")]
-        save_wasm_pubkeys(&self.wasm_saved_pubkeys, storage);
+        save_wasm_pubkeys(&self.keys.wasm_saved_pubkeys, storage);
         #[cfg(not(target_arch = "wasm32"))]
         {
             save_recent(storage, "recent_enc", &self.recent_encrypt_files);
@@ -899,13 +238,13 @@ impl eframe::App for PqfileApp {
 
         // Clipboard auto-clear timer.
         if self.settings.clipboard_auto_clear {
-            if let Some(t) = self.clipboard_last_used {
+            if let Some(t) = self.clipboard.last_used {
                 let elapsed = crate::types::current_unix_secs().saturating_sub(t);
                 let timeout = self.settings.clipboard_clear_secs as u64;
                 if elapsed >= timeout {
-                    self.clipboard_plain.zeroize();
-                    self.clipboard_cipher.zeroize();
-                    self.clipboard_last_used = None;
+                    self.clipboard.plain.zeroize();
+                    self.clipboard.cipher.zeroize();
+                    self.clipboard.last_used = None;
                     ctx.request_repaint();
                 } else {
                     ctx.request_repaint_after(std::time::Duration::from_secs(timeout - elapsed));
@@ -1194,9 +533,9 @@ impl PqfileApp {
         match tab {
             Tab::Encrypt => {
                 if ext == "pem" {
-                    *self.encrypt_pubkey.pending.lock().unwrap() = Some(picked);
+                    *self.encrypt.pubkey.pending.lock().unwrap() = Some(picked);
                 } else {
-                    self.encrypt_files.push(MultiFileEntry {
+                    self.encrypt.files.push(MultiFileEntry {
                         name: picked.name,
                         data: picked.data,
                         path: picked.path,
@@ -1206,9 +545,9 @@ impl PqfileApp {
             }
             Tab::Decrypt => {
                 if ext == "pem" {
-                    *self.decrypt_privkey.pending.lock().unwrap() = Some(picked);
+                    *self.decrypt.privkey.pending.lock().unwrap() = Some(picked);
                 } else {
-                    self.decrypt_files.push(MultiFileEntry {
+                    self.decrypt.files.push(MultiFileEntry {
                         name: picked.name,
                         data: picked.data,
                         path: picked.path,
@@ -1218,25 +557,25 @@ impl PqfileApp {
             }
             Tab::Sign => {
                 if ext == "pem" {
-                    *self.sign_sk.pending.lock().unwrap() = Some(picked);
+                    *self.sign.sk.pending.lock().unwrap() = Some(picked);
                 } else if ext == "sig" {
-                    *self.sign_sig_file.pending.lock().unwrap() = Some(picked);
+                    *self.sign.sig_file.pending.lock().unwrap() = Some(picked);
                 } else {
-                    *self.sign_input_file.pending.lock().unwrap() = Some(picked);
+                    *self.sign.input_file.pending.lock().unwrap() = Some(picked);
                 }
             }
             Tab::Signcrypt => {
                 if ext == "pqf" {
-                    *self.signdecrypt_input.pending.lock().unwrap() = Some(picked);
+                    *self.signcrypt.dec_input.pending.lock().unwrap() = Some(picked);
                 } else {
-                    *self.signcrypt_input.pending.lock().unwrap() = Some(picked);
+                    *self.signcrypt.input.pending.lock().unwrap() = Some(picked);
                 }
             }
             Tab::Archive => {
                 if ext == "pqf" {
-                    *self.extract_input.pending.lock().unwrap() = Some(picked);
+                    *self.archive.extract_input.pending.lock().unwrap() = Some(picked);
                 } else {
-                    self.archive_files.push(MultiFileEntry {
+                    self.archive.files.push(MultiFileEntry {
                         name: picked.name,
                         data: picked.data,
                         path: picked.path,
@@ -1246,7 +585,7 @@ impl PqfileApp {
             }
             Tab::Shamir => {
                 if ext == "pem" {
-                    self.shamir_shares.push(MultiFileEntry {
+                    self.shamir.shares.push(MultiFileEntry {
                         name: picked.name,
                         data: picked.data,
                         path: picked.path,
@@ -1255,7 +594,7 @@ impl PqfileApp {
                 }
             }
             Tab::Inspect => {
-                *self.doctor_file.pending.lock().unwrap() = Some(picked);
+                *self.doctor.file.pending.lock().unwrap() = Some(picked);
             }
             _ => {}
         }
@@ -1279,34 +618,87 @@ fn drain_batch_pending(pending: &BatchPending, files: &mut Vec<MultiFileEntry>) 
     false
 }
 
+/// Applies a batch job's completed per-file results to `files`. Once the job
+/// has finished: toasts and records a summary, pushes every successfully
+/// processed source path onto `recent`, clears `job`, and returns
+/// `Some(all_succeeded)`. Returns `None` while the job is still running (or
+/// when there is none).
 #[cfg(not(target_arch = "wasm32"))]
-fn apply_job_results(results: Vec<(usize, OpStatus)>, files: &mut [MultiFileEntry]) {
+fn drain_batch_job(
+    job: &mut Option<crate::types::BatchJobHandle>,
+    files: &mut [MultiFileEntry],
+    verb: &str,
+    toasts: &mut crate::toast::Toasts,
+    summary: &mut Option<OpStatus>,
+    recent: &mut Vec<String>,
+) -> Option<bool> {
+    let (results, finished) = match job.as_ref().map(|j| j.try_lock()) {
+        Some(Ok(mut g)) => (std::mem::take(&mut g.results), g.finished),
+        _ => (Vec::new(), false),
+    };
     for (i, status) in results {
         if let Some(e) = files.get_mut(i) {
             e.status = status;
         }
     }
+    if !finished {
+        return None;
+    }
+    *job = None;
+    let ok = files
+        .iter()
+        .filter(|e| matches!(e.status, OpStatus::Ok(_)))
+        .count();
+    let err = files
+        .iter()
+        .filter(|e| matches!(e.status, OpStatus::Err(_)))
+        .count();
+    if ok + err > 0 {
+        if err == 0 {
+            let msg = format!(
+                "{ok} file{} {verb} successfully.",
+                if ok == 1 { "" } else { "s" }
+            );
+            toasts.success(msg.clone());
+            *summary = Some(OpStatus::Ok(msg));
+        } else {
+            let msg = format!("{ok} succeeded, {err} failed.");
+            toasts.error(msg.clone());
+            *summary = Some(OpStatus::Err(msg));
+        }
+    }
+    for e in files.iter() {
+        if let (OpStatus::Ok(_), Some(p)) = (&e.status, &e.path) {
+            push_recent(recent, p.to_string_lossy().into_owned());
+        }
+    }
+    Some(err == 0 && ok > 0)
 }
 
 impl PqfileApp {
     fn promote_staged_pubkey(&mut self) {
-        if !self.encrypt_pubkey.loaded() {
+        if !self.encrypt.pubkey.loaded() {
             return;
         }
-        if let Some(pem) = self.encrypt_pubkey.as_str().map(str::to_owned) {
+        if let Some(pem) = self.encrypt.pubkey.as_str().map(str::to_owned) {
             if pqfile::cert::is_certificate(&pem) {
                 self.add_cert_recipient(&pem);
-            } else if !self.encrypt_recipients.iter().any(|r| r.pem == pem) {
-                let name = std::mem::take(&mut self.encrypt_pubkey.name);
-                let variant_name = pem_variant_name(&pem);
-                self.encrypt_recipients.push(RecipientEntry {
-                    name,
-                    pem,
-                    variant_name,
-                });
+            } else if let Err(e) = self.encrypt.pubkey.recipient_pem("") {
+                self.encrypt.recipient_error = OpStatus::Err(e);
+            } else {
+                self.encrypt.recipient_error = OpStatus::None;
+                if !self.encrypt.recipients.iter().any(|r| r.pem == pem) {
+                    let name = std::mem::take(&mut self.encrypt.pubkey.name);
+                    let variant_name = pem_variant_name(&pem);
+                    self.encrypt.recipients.push(RecipientEntry {
+                        name,
+                        pem,
+                        variant_name,
+                    });
+                }
             }
         }
-        self.encrypt_pubkey.clear();
+        self.encrypt.pubkey.clear();
     }
 
     /// Resolves a staged certificate PEM against `encrypt_ca_key` and, if it
@@ -1314,8 +706,8 @@ impl PqfileApp {
     /// recipient. Failures are surfaced via `encrypt_recipient_error` rather
     /// than silently dropped, mirroring the CLI's `-r <CERT> --ca-key <VK>`.
     fn add_cert_recipient(&mut self, cert_pem: &str) {
-        let Some(ca_vk_pem) = self.encrypt_ca_key.as_str() else {
-            self.encrypt_recipient_error = OpStatus::Err(
+        let Some(ca_vk_pem) = self.encrypt.ca_key.as_str() else {
+            self.encrypt.recipient_error = OpStatus::Err(
                 "This is a certificate; load the CA verifying key above first.".to_owned(),
             );
             return;
@@ -1324,165 +716,85 @@ impl PqfileApp {
             Ok(cert) if cert.permits(pqfile::cert::cert_use::ENCRYPT) => {
                 if let Err(e) = pqfile::cert::check_cert_not_revoked_pem(
                     ca_vk_pem,
-                    self.encrypt_ca_revocations.as_str(),
+                    self.encrypt.ca_revocations.as_str(),
                     cert_pem,
                 ) {
-                    self.encrypt_recipient_error = OpStatus::Err(e.to_string());
+                    self.encrypt.recipient_error = OpStatus::Err(e.to_string());
                     return;
                 }
                 let pem = cert.subject_pem;
-                if !self.encrypt_recipients.iter().any(|r| r.pem == pem) {
+                if !self.encrypt.recipients.iter().any(|r| r.pem == pem) {
                     let variant_name = pem_variant_name(&pem);
-                    self.encrypt_recipients.push(RecipientEntry {
+                    self.encrypt.recipients.push(RecipientEntry {
                         name: format!("{} (cert)", cert.label),
                         pem,
                         variant_name,
                     });
                 }
-                self.encrypt_recipient_error = OpStatus::None;
+                self.encrypt.recipient_error = OpStatus::None;
             }
             Ok(cert) => {
-                self.encrypt_recipient_error = OpStatus::Err(format!(
+                self.encrypt.recipient_error = OpStatus::Err(format!(
                     "Certificate '{}' does not permit encryption use.",
                     cert.label
                 ));
             }
             Err(e) => {
-                self.encrypt_recipient_error = OpStatus::Err(e.to_string());
+                self.encrypt.recipient_error = OpStatus::Err(e.to_string());
             }
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn drain_encrypt_job_results(&mut self) -> bool {
-        let (results, finished) = if let Some(job) = self.encrypt_job.as_ref() {
-            if let Ok(mut g) = job.try_lock() {
-                (std::mem::take(&mut g.results), g.finished)
-            } else {
-                (Vec::new(), false)
-            }
-        } else {
-            (Vec::new(), false)
+        let e = &mut self.encrypt;
+        let Some(all_ok) = drain_batch_job(
+            &mut e.job,
+            &mut e.files,
+            "encrypted",
+            &mut self.toasts,
+            &mut e.batch_summary,
+            &mut self.recent_encrypt_files,
+        ) else {
+            return false;
         };
-        apply_job_results(results, &mut self.encrypt_files);
-        if finished {
-            let ok = self
-                .encrypt_files
-                .iter()
-                .filter(|e| matches!(e.status, OpStatus::Ok(_)))
-                .count();
-            let err = self
-                .encrypt_files
-                .iter()
-                .filter(|e| matches!(e.status, OpStatus::Err(_)))
-                .count();
-            if ok + err > 0 {
-                if err == 0 {
-                    let msg = format!(
-                        "{ok} file{} encrypted successfully.",
-                        if ok == 1 { "" } else { "s" }
-                    );
-                    self.toasts.success(msg.clone());
-                    self.encrypt_batch_summary = Some(OpStatus::Ok(msg));
-                } else {
-                    let msg = format!("{ok} succeeded, {err} failed.");
-                    self.toasts.error(msg.clone());
-                    self.encrypt_batch_summary = Some(OpStatus::Err(msg));
-                }
-            }
-            // Record successfully encrypted source files as recent.
-            for e in &self.encrypt_files {
-                if matches!(e.status, OpStatus::Ok(_)) {
-                    if let Some(ref p) = e.path {
-                        push_recent(
-                            &mut self.recent_encrypt_files,
-                            p.to_string_lossy().into_owned(),
-                        );
-                    }
-                }
-            }
-            let all_ok = self.settings.auto_clear && err == 0 && ok > 0;
-            if all_ok {
-                self.encrypt_recipients.clear();
-                self.encrypt_files.clear();
-                self.encrypt_passphrase.zeroize();
-                self.encrypt_passphrase_confirm.zeroize();
-                self.encrypt_keyfile.clear();
-                #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                self.encrypt_fido2_pin.zeroize();
-                self.encrypt_batch_summary = None;
-            }
-            self.encrypt_job = None;
+        if self.settings.auto_clear && all_ok {
+            e.recipients.clear();
+            e.files.clear();
+            e.passphrase.zeroize();
+            e.passphrase_confirm.zeroize();
+            e.factor.wipe_secrets();
+            e.batch_summary = None;
         }
-        finished
+        true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn drain_decrypt_job_results(&mut self) -> bool {
-        let (results, finished) = if let Some(job) = self.decrypt_batch_job.as_ref() {
-            if let Ok(mut g) = job.try_lock() {
-                (std::mem::take(&mut g.results), g.finished)
-            } else {
-                (Vec::new(), false)
-            }
-        } else {
-            (Vec::new(), false)
+        let d = &mut self.decrypt;
+        let Some(all_ok) = drain_batch_job(
+            &mut d.batch_job,
+            &mut d.files,
+            "decrypted",
+            &mut self.toasts,
+            &mut d.batch_summary,
+            &mut self.recent_decrypt_files,
+        ) else {
+            return false;
         };
-        apply_job_results(results, &mut self.decrypt_files);
-        if finished {
-            let ok = self
-                .decrypt_files
-                .iter()
-                .filter(|e| matches!(e.status, OpStatus::Ok(_)))
-                .count();
-            let err = self
-                .decrypt_files
-                .iter()
-                .filter(|e| matches!(e.status, OpStatus::Err(_)))
-                .count();
-            if ok + err > 0 {
-                if err == 0 {
-                    let msg = format!(
-                        "{ok} file{} decrypted successfully.",
-                        if ok == 1 { "" } else { "s" }
-                    );
-                    self.toasts.success(msg.clone());
-                    self.decrypt_batch_summary = Some(OpStatus::Ok(msg));
-                } else {
-                    let msg = format!("{ok} succeeded, {err} failed.");
-                    self.toasts.error(msg.clone());
-                    self.decrypt_batch_summary = Some(OpStatus::Err(msg));
-                }
-            }
-            // Record successfully decrypted source files as recent.
-            for e in &self.decrypt_files {
-                if matches!(e.status, OpStatus::Ok(_)) {
-                    if let Some(ref p) = e.path {
-                        push_recent(
-                            &mut self.recent_decrypt_files,
-                            p.to_string_lossy().into_owned(),
-                        );
-                    }
-                }
-            }
-            // Record the private key used as recent.
-            if let Some(ref p) = self.decrypt_privkey.path {
-                push_recent(&mut self.recent_privkeys, p.to_string_lossy().into_owned());
-            }
-            let all_ok = self.settings.auto_clear && err == 0 && ok > 0;
-            if all_ok {
-                self.decrypt_privkey.clear();
-                self.decrypt_files.clear();
-                self.decrypt_passphrase.zeroize();
-                self.decrypt_v10_passphrase.zeroize();
-                self.decrypt_keyfile.clear();
-                #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                self.decrypt_fido2_pin.zeroize();
-                self.decrypt_batch_summary = None;
-            }
-            self.decrypt_batch_job = None;
+        // Record the private key used as recent.
+        if let Some(ref p) = d.privkey.path {
+            push_recent(&mut self.recent_privkeys, p.to_string_lossy().into_owned());
         }
-        finished
+        if self.settings.auto_clear && all_ok {
+            d.privkey.clear();
+            d.files.clear();
+            d.passphrase.zeroize();
+            d.v10_passphrase.zeroize();
+            d.factor.wipe_secrets();
+            d.batch_summary = None;
+        }
+        true
     }
 }
 
@@ -1490,113 +802,111 @@ impl PqfileApp {
 
 impl PqfileApp {
     pub(crate) fn poll_files(&mut self) -> bool {
-        self.encrypt_pubkey.poll();
+        self.encrypt.pubkey.poll();
         self.promote_staged_pubkey();
-        self.encrypt_ca_key.poll();
-        self.encrypt_keyfile.poll();
-        self.encrypt_fido2_enrollment.poll();
-        self.encrypt_webauthn_enrollment.poll();
-        self.decrypt_privkey.poll();
-        self.decrypt_keyfile.poll();
-        self.decrypt_fido2_enrollment.poll();
-        self.decrypt_webauthn_enrollment.poll();
-        self.doctor_file.poll();
+        self.encrypt.factor.poll();
+        self.decrypt.factor.poll();
 
-        // Sign tab
-        self.sign_sk.poll();
-        self.sign_input_file.poll();
-        self.sign_vk.poll();
-        self.sign_verify_file.poll();
-        self.sign_sig_file.poll();
-
-        // Signcrypt tab
-        self.signcrypt_sk.poll();
-        self.signcrypt_pubkey.poll();
-        self.signcrypt_input.poll();
-        self.signdecrypt_privkey.poll();
-        self.signdecrypt_vk.poll();
-        self.signdecrypt_input.poll();
-
-        // Archive tab
-        self.archive_pubkey.poll();
-        self.extract_privkey.poll();
-        self.extract_input.poll();
-
-        // Shamir tab
-        self.shamir_split_privkey.poll();
-
-        // Tools tab
-        self.revoke_pubkey.poll();
-        self.rekey_privkey.poll();
-        self.rekey_new_pubkey.poll();
-        self.rekey_input.poll();
-        self.add_recipient_privkey.poll();
-        self.add_recipient_new_pubkey.poll();
-        self.add_recipient_input.poll();
-
-        // Keys tab: Issue / Verify / Revoke Certificate panel
-        self.cert_issue_ca_key.poll();
-        self.cert_issue_subject_key.poll();
-        self.cert_verify_ca_vk.poll();
-        self.cert_verify_cert.poll();
-        self.cert_verify_revocations.poll();
-        self.cert_revoke_ca_key.poll();
-        self.cert_revoke_cert.poll();
-        self.cert_revoke_existing.poll();
-        self.encrypt_ca_revocations.poll();
-
-        // Sealed Sender tab
-        self.seal_sender_identity_key.poll();
-        self.seal_recipient_identity_pubkey.poll();
-        self.seal_recipient_pubkey.poll();
-        self.seal_input.poll();
-        self.unseal_privkey.poll();
-        self.unseal_identity_key.poll();
-        self.unseal_sender_identity_pubkey.poll();
-        self.unseal_input.poll();
+        // Every other single-file slot, across all tabs.
+        #[cfg_attr(not(feature = "stego"), allow(unused_mut))]
+        let mut slots: Vec<&mut FileInput> = vec![
+            &mut self.encrypt.pubkey,
+            &mut self.encrypt.ca_key,
+            &mut self.encrypt.ca_revocations,
+            &mut self.decrypt.privkey,
+            &mut self.decrypt.rekey.privkey,
+            &mut self.decrypt.rekey.new_pubkey,
+            &mut self.decrypt.rekey.input,
+            &mut self.decrypt.add_recipient.privkey,
+            &mut self.decrypt.add_recipient.new_pubkey,
+            &mut self.decrypt.add_recipient.input,
+            &mut self.doctor.file,
+            &mut self.sign.sk,
+            &mut self.sign.input_file,
+            &mut self.sign.vk,
+            &mut self.sign.verify_file,
+            &mut self.sign.sig_file,
+            &mut self.signcrypt.sk,
+            &mut self.signcrypt.pubkey,
+            &mut self.signcrypt.input,
+            &mut self.signcrypt.dec_privkey,
+            &mut self.signcrypt.dec_vk,
+            &mut self.signcrypt.dec_input,
+            &mut self.archive.pubkey,
+            &mut self.archive.extract_privkey,
+            &mut self.archive.extract_input,
+            &mut self.shamir.split_privkey,
+            &mut self.key_tools.revoke_pubkey,
+            &mut self.cert.issue_ca_key,
+            &mut self.cert.issue_subject_key,
+            &mut self.cert.verify_ca_vk,
+            &mut self.cert.verify_cert,
+            &mut self.cert.verify_revocations,
+            &mut self.cert.revoke_ca_key,
+            &mut self.cert.revoke_cert,
+            &mut self.cert.revoke_existing,
+            &mut self.sealed.seal_sender_identity_key,
+            &mut self.sealed.seal_recipient_identity_pubkey,
+            &mut self.sealed.seal_recipient_pubkey,
+            &mut self.sealed.seal_input,
+            &mut self.sealed.unseal_privkey,
+            &mut self.sealed.unseal_identity_key,
+            &mut self.sealed.unseal_sender_identity_pubkey,
+            &mut self.sealed.unseal_input,
+            &mut self.clipboard.pubkey,
+            &mut self.clipboard.privkey,
+        ];
         #[cfg(feature = "stego")]
-        {
-            self.stego_bury_cover.poll();
-            self.stego_bury_payload.poll();
-            self.stego_exhume_image.poll();
+        slots.extend([
+            &mut self.stego.bury_cover,
+            &mut self.stego.bury_payload,
+            &mut self.stego.exhume_image,
+        ]);
+        // A slot whose lock was contended this frame still holds its pick;
+        // ask for another frame so it lands promptly.
+        let mut singles_pending = false;
+        for slot in slots {
+            slot.poll();
+            singles_pending |= slot
+                .pending
+                .try_lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
         }
 
-        let enc_batch = drain_batch_pending(&self.encrypt_batch_pending, &mut self.encrypt_files);
-        let dec_batch = drain_batch_pending(&self.decrypt_batch_pending, &mut self.decrypt_files);
-        let arc_batch = drain_batch_pending(&self.archive_batch_pending, &mut self.archive_files);
-        let sha_batch = drain_batch_pending(&self.shamir_shares_pending, &mut self.shamir_shares);
-        let batch_arrived = enc_batch || dec_batch || arc_batch || sha_batch;
+        let mut batch_arrived = false;
+        let mut batch_pending = false;
+        for (pending, files) in [
+            (&self.encrypt.batch_pending, &mut self.encrypt.files),
+            (&self.decrypt.batch_pending, &mut self.decrypt.files),
+            (&self.archive.batch_pending, &mut self.archive.files),
+            (&self.shamir.shares_pending, &mut self.shamir.shares),
+        ] {
+            batch_arrived |= drain_batch_pending(pending, files);
+            batch_pending |= pending.try_lock().map(|g| g.is_some()).unwrap_or(false);
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let enc_update = self.drain_encrypt_job_results();
+        let job_update = self.drain_encrypt_job_results() | self.drain_decrypt_job_results();
         #[cfg(target_arch = "wasm32")]
-        let enc_update = false;
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let dec_update = self.drain_decrypt_job_results();
-        #[cfg(target_arch = "wasm32")]
-        let dec_update = false;
+        let job_update = false;
 
         #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-        self.poll_fido2_jobs();
+        self.fido2_enroll.poll();
 
         #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
         self.poll_update_check();
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
         {
-            self.poll_webauthn_enroll_job();
+            self.webauthn_enroll.poll();
             self.poll_encrypt_webauthn();
             self.poll_decrypt_webauthn();
         }
 
-        // Clipboard tool file slots
-        self.clipboard_pubkey.poll();
-        self.clipboard_privkey.poll();
-
         // Drain watchfolder log messages.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref handle) = self.watch_handle {
+        if let Some(ref handle) = self.encrypt.watch_handle {
             while let Ok(msg) = handle.log_rx.try_recv() {
                 // Toasted here (not just appended to `watch_log`) since the
                 // watcher runs in the background - the user may well be on a
@@ -1607,54 +917,14 @@ impl PqfileApp {
                     WatchLogLevel::Err => self.toasts.error(msg.text.clone()),
                     WatchLogLevel::Warn => {}
                 }
-                self.watch_log.push(msg);
-                if self.watch_log.len() > 200 {
-                    self.watch_log.drain(..100);
+                self.encrypt.watch_log.push(msg);
+                if self.encrypt.watch_log.len() > 200 {
+                    self.encrypt.watch_log.drain(..100);
                 }
             }
         }
 
-        let singles_pending = [
-            &self.encrypt_pubkey,
-            &self.decrypt_privkey,
-            &self.sign_sk,
-            &self.sign_input_file,
-            &self.sign_vk,
-            &self.sign_verify_file,
-            &self.sign_sig_file,
-            &self.signcrypt_sk,
-            &self.signcrypt_pubkey,
-            &self.signcrypt_input,
-            &self.signdecrypt_privkey,
-            &self.signdecrypt_vk,
-            &self.signdecrypt_input,
-            &self.archive_pubkey,
-            &self.extract_privkey,
-            &self.extract_input,
-            &self.shamir_split_privkey,
-            &self.revoke_pubkey,
-            &self.rekey_privkey,
-            &self.rekey_new_pubkey,
-            &self.rekey_input,
-            &self.add_recipient_privkey,
-            &self.add_recipient_new_pubkey,
-            &self.add_recipient_input,
-            &self.clipboard_pubkey,
-            &self.clipboard_privkey,
-        ]
-        .iter()
-        .any(|f| f.pending.try_lock().map(|g| g.is_some()).unwrap_or(false));
-
-        let batch_pending = [
-            &self.encrypt_batch_pending,
-            &self.decrypt_batch_pending,
-            &self.archive_batch_pending,
-            &self.shamir_shares_pending,
-        ]
-        .iter()
-        .any(|p| p.try_lock().map(|g| g.is_some()).unwrap_or(false));
-
-        singles_pending || batch_arrived || batch_pending || enc_update || dec_update
+        singles_pending || batch_arrived || batch_pending || job_update
     }
 }
 
@@ -2580,12 +1850,13 @@ impl PqfileApp {
         use std::sync::Arc;
         use std::time::Duration;
 
-        let dir = self.watch_dir.clone();
+        let dir = self.encrypt.watch_dir.clone();
         if dir.is_empty() {
             return;
         }
         let pub_pems: Vec<String> = self
-            .encrypt_recipients
+            .encrypt
+            .recipients
             .iter()
             .map(|r| r.pem.clone())
             .collect();
@@ -2680,7 +1951,9 @@ impl PqfileApp {
                                     let msg = match result {
                                         Ok(ct) => {
                                             if !confirm || !out_path.exists() {
-                                                match crate::widgets::atomic_write(&out_path, &ct) {
+                                                match pqfile::atomic_output::write_atomic(
+                                                    &out_path, &ct,
+                                                ) {
                                                     Ok(()) => WatchLogEntry {
                                                         level: WatchLogLevel::Ok,
                                                         text: out_name,
@@ -2714,22 +1987,22 @@ impl PqfileApp {
             }
         });
 
-        self.watch_handle = Some(WatchHandle {
+        self.encrypt.watch_handle = Some(WatchHandle {
             log_rx: rx,
             stop_flag,
         });
-        self.watch_active = true;
-        self.watch_log.clear();
+        self.encrypt.watch_active = true;
+        self.encrypt.watch_log.clear();
     }
 
     pub(crate) fn stop_watch(&mut self) {
-        if let Some(ref handle) = self.watch_handle {
+        if let Some(ref handle) = self.encrypt.watch_handle {
             handle
                 .stop_flag
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.watch_handle = None;
-        self.watch_active = false;
+        self.encrypt.watch_handle = None;
+        self.encrypt.watch_active = false;
     }
 }
 

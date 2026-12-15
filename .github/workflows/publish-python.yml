@@ -10,10 +10,12 @@ name: Publish Python bindings
 # does anything here touch the (also human-gated) `release` environment.
 # Builds a wheel per platform via PyO3/maturin-action (manylinux is handled
 # automatically by its bundled Docker image on the Linux leg) plus an sdist,
-# then uploads everything to PyPI. One CPython interpreter per wheel for
-# now (whatever actions/setup-python installs) - a full cp39-cp314 matrix, or
-# switching to PyO3's `abi3` feature to build one wheel per platform instead
-# of one per interpreter, is future work, not done here.
+# then uploads everything to PyPI. pqfile-python enables PyO3's `abi3-py39`
+# feature (see pqfile-python/Cargo.toml), so each platform leg builds a single
+# stable-ABI wheel tagged cp39-abi3 that installs on every CPython from 3.9
+# (pyproject.toml's requires-python floor) up, instead of one wheel per
+# interpreter. The interpreter setup-python installs below is only the build
+# host; it does not limit which Pythons the wheel supports.
 #
 # workflow_dispatch exists for exactly what happened the first time this ran
 # for real (v4.3.3): a newly-added workflow file is disabled by default in
@@ -79,6 +81,23 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --out dist
           manylinux: auto
+
+      # Guard against the abi3 feature being dropped from Cargo.toml: that
+      # would silently fall back to a wheel for the build interpreter only
+      # (cp312), leaving every other Python version without a wheel.
+      - name: Check the wheel is a cp39-abi3 wheel
+        shell: bash
+        run: |
+          shopt -s nullglob
+          wheels=(pqfile-python/dist/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one wheel, found ${#wheels[@]}"
+            exit 1
+          fi
+          case "${wheels[0]}" in
+            *-cp39-abi3-*) echo "OK: ${wheels[0]}" ;;
+            *) echo "::error::${wheels[0]} is not a cp39-abi3 wheel"; exit 1 ;;
+          esac
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

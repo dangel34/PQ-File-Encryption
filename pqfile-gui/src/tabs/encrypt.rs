@@ -3,7 +3,8 @@ use crate::colors::{
     c_accent, c_card, c_chrome, c_green, c_overlay, c_red, c_subtext, c_surface0, c_surface1,
     c_text, c_yellow,
 };
-use crate::types::{EncryptMode, OpStatus, SecondFactorMode, Tab};
+use crate::tabs::second_factor::SecondFactorInputs;
+use crate::types::{EncryptMode, OpStatus, Tab};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::widgets::pick_folder_files;
 use crate::widgets::{
@@ -17,9 +18,7 @@ use std::io::{Cursor, Read};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(target_arch = "wasm32")]
-use zeroize::Zeroize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 enum ListAction {
     None,
@@ -29,36 +28,161 @@ enum ListAction {
 
 /// What to encrypt each file to, resolved once per batch (not once per file):
 /// either the public-key recipient list, or a v10 passphrase with an optional
-/// second factor. `Fido2 { .. }` carries the enrollment path and PIN rather
-/// than an already-derived secret, since deriving it means touching hardware
-/// and must happen on the worker thread, not the UI thread.
+/// second factor (see [`SecondFactorInputs`] for why hardware factors are not
+/// derived yet at this point).
 enum EncryptTarget {
     PublicKeys(Vec<String>),
     Passphrase {
         passphrase: Zeroizing<String>,
-        keyfile: Option<Vec<u8>>,
-        #[cfg_attr(
-            not(all(not(target_arch = "wasm32"), feature = "fido2")),
-            allow(dead_code)
-        )]
-        fido2: Option<(std::path::PathBuf, Option<Zeroizing<String>>)>,
-        // Browser-native equivalent of `fido2`, resolved asynchronously (a
-        // passkey prompt) rather than on a native worker thread - see
-        // `handle_encrypt_all`'s wasm branch and `poll_encrypt_webauthn`.
-        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-        webauthn: Option<crate::webauthn::Enrollment>,
+        factors: SecondFactorInputs,
     },
 }
 
+/// Encrypt tab state (including the native-only watchfolder panel).
+pub(crate) struct EncryptState {
+    /// Staging slot: files/drops land here, then poll_files promotes to `recipients`.
+    pub(crate) pubkey: crate::types::FileInput,
+    pub(crate) recipients: Vec<crate::types::RecipientEntry>,
+    /// CA verifying key, consulted only when a staged recipient PEM turns out to be a
+    /// certificate (produced by the Keys tab's Issue Certificate panel or the CLI's
+    /// `issue-cert`). Unused otherwise.
+    pub(crate) ca_key: crate::types::FileInput,
+    /// CA-signed revocation list, consulted alongside `ca_key` when set.
+    /// Optional: a staged certificate is accepted even without a matching entry.
+    pub(crate) ca_revocations: crate::types::FileInput,
+    /// Surfaces certificate resolution failures (missing/wrong CA key, expired
+    /// certificate, wrong allowed-use) from `promote_staged_pubkey`, distinct from any
+    /// per-file encrypt status.
+    pub(crate) recipient_error: crate::types::OpStatus,
+    pub(crate) files: Vec<crate::types::MultiFileEntry>,
+    pub(crate) batch_pending: crate::types::BatchPending,
+    /// Public-key recipients, or a v10 passphrase-only file with no key pair.
+    pub(crate) mode: EncryptMode,
+    pub(crate) passphrase: zeroize::Zeroizing<String>,
+    pub(crate) passphrase_confirm: zeroize::Zeroizing<String>,
+    pub(crate) passphrase_visible: bool,
+    /// Which v10 second factor (if any) accompanies the passphrase.
+    pub(crate) factor: crate::tabs::second_factor::SecondFactorState,
+    /// Outstanding async PRF derivation for an in-progress encrypt batch; its
+    /// presence (independent of `wasm_queue`) is what puts the tab in the
+    /// "waiting for passkey" state before the queue starts.
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+    pub(crate) webauthn_derive_pending: Option<crate::types::WebAuthnPending<Zeroizing<[u8; 32]>>>,
+    /// Passphrase to resume encrypting with once `webauthn_derive_pending`
+    /// resolves; `EncryptTarget::Passphrase` was already destructured by the
+    /// time the async call was kicked off, so this isn't otherwise recoverable.
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+    pub(crate) webauthn_resume: Option<zeroize::Zeroizing<String>>,
+    /// Pad recipient count to the next power of two with random dummy slots (v9 format).
+    pub(crate) pad_recipients: bool,
+    /// Pad plaintext length to a Padmé bucket before encrypting (hides exact file size).
+    pub(crate) pad: bool,
+    /// Omit the .pqf magic, version byte, and KEM variant field entirely (single recipient only).
+    pub(crate) stealth: bool,
+    /// Write a Reed-Solomon forward-error-correction sidecar alongside the
+    /// output, protecting against cold-storage bit rot (not tampering, which
+    /// AEAD authentication already covers).
+    #[cfg(feature = "fec")]
+    pub(crate) fec: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) compress: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) compress_level: i32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) job: Option<crate::types::BatchJobHandle>,
+    // WASM frame-by-frame encrypt queue (replaces the background thread).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) wasm_queue: Vec<(usize, String, Vec<u8>)>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) wasm_target: Option<ResolvedEncryptTarget>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) wasm_done: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) wasm_total: usize,
+    pub(crate) batch_summary: Option<crate::types::OpStatus>,
+    // Watchfolder (native only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watch_dir: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watch_active: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watch_handle: Option<crate::app::WatchHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watch_log: Vec<crate::types::WatchLogEntry>,
+}
+
+impl Default for EncryptState {
+    fn default() -> Self {
+        Self {
+            pubkey: Default::default(),
+            recipients: Vec::new(),
+            ca_key: Default::default(),
+            ca_revocations: Default::default(),
+            recipient_error: crate::types::OpStatus::None,
+            files: Vec::new(),
+            batch_pending: Default::default(),
+            mode: EncryptMode::default(),
+            passphrase: Default::default(),
+            passphrase_confirm: Default::default(),
+            passphrase_visible: false,
+            factor: Default::default(),
+            #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+            webauthn_derive_pending: None,
+            #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+            webauthn_resume: None,
+            pad_recipients: false,
+            pad: false,
+            stealth: false,
+            #[cfg(feature = "fec")]
+            fec: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            compress: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            compress_level: 3,
+            #[cfg(not(target_arch = "wasm32"))]
+            job: None,
+            #[cfg(target_arch = "wasm32")]
+            wasm_queue: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            wasm_target: None,
+            #[cfg(target_arch = "wasm32")]
+            wasm_done: 0,
+            #[cfg(target_arch = "wasm32")]
+            wasm_total: 0,
+            batch_summary: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            watch_dir: String::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            watch_active: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            watch_handle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            watch_log: Vec::new(),
+        }
+    }
+}
+
 impl PqfileApp {
+    // `ctx` only feeds the native worker thread and the web passkey prompt.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(feature = "webauthn-prf")),
+        allow(unused_variables)
+    )]
     pub(crate) fn handle_encrypt_all(&mut self, ctx: &egui::Context) {
         let target = match self.build_encrypt_target() {
             Ok(t) => t,
             Err(msg) => {
-                self.encrypt_batch_summary = Some(OpStatus::Err(msg));
+                self.encrypt.batch_summary = Some(OpStatus::Err(msg));
                 return;
             }
         };
+        // The batch holds its own copies now; don't leave the secrets sitting
+        // in the text fields, whatever the outcome.
+        if matches!(target, EncryptTarget::Passphrase { .. }) {
+            self.encrypt.passphrase.zeroize();
+            self.encrypt.passphrase_confirm.zeroize();
+            self.encrypt.factor.zeroize_pin();
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -68,10 +192,14 @@ impl PqfileApp {
         #[cfg(target_arch = "wasm32")]
         {
             match target {
+                #[cfg(feature = "webauthn-prf")]
                 EncryptTarget::Passphrase {
                     passphrase,
-                    webauthn: Some(enrollment),
-                    ..
+                    factors:
+                        SecondFactorInputs {
+                            webauthn: Some(enrollment),
+                            ..
+                        },
                 } => {
                     // WebAuthn PRF derivation is an async browser prompt, so
                     // it can't resolve synchronously the way every other
@@ -79,10 +207,10 @@ impl PqfileApp {
                     // queue starts once poll_encrypt_webauthn sees the result
                     // next frame (or a few frames later, once the user
                     // completes the passkey ceremony).
-                    self.encrypt_webauthn_resume = Some(passphrase);
+                    self.encrypt.webauthn_resume = Some(passphrase);
                     let pending: crate::types::WebAuthnPending<Zeroizing<[u8; 32]>> =
                         std::sync::Arc::new(std::sync::Mutex::new(None));
-                    self.encrypt_webauthn_derive_pending = Some(std::sync::Arc::clone(&pending));
+                    self.encrypt.webauthn_derive_pending = Some(std::sync::Arc::clone(&pending));
                     let ctx = ctx.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         let result = crate::webauthn::derive_secret(&enrollment).await;
@@ -92,7 +220,7 @@ impl PqfileApp {
                 }
                 other => match resolve_encrypt_target(other) {
                     Ok(resolved) => self.run_encrypt_wasm(resolved),
-                    Err(msg) => self.encrypt_batch_summary = Some(OpStatus::Err(msg)),
+                    Err(msg) => self.encrypt.batch_summary = Some(OpStatus::Err(msg)),
                 },
             }
         }
@@ -101,20 +229,20 @@ impl PqfileApp {
     /// Called once per frame: drains an outstanding WebAuthn PRF derivation
     /// kicked off by `handle_encrypt_all` and, once it resolves, starts the
     /// encrypt queue that was deferred waiting for it.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
     pub(crate) fn poll_encrypt_webauthn(&mut self) {
-        let Some(pending) = &self.encrypt_webauthn_derive_pending else {
+        let Some(pending) = &self.encrypt.webauthn_derive_pending else {
             return;
         };
         let Some(result) = pending.lock().unwrap().take() else {
             return;
         };
-        self.encrypt_webauthn_derive_pending = None;
-        let passphrase = self.encrypt_webauthn_resume.take();
+        self.encrypt.webauthn_derive_pending = None;
+        let passphrase = self.encrypt.webauthn_resume.take();
         match result {
             Ok(secret) => {
                 let Some(passphrase) = passphrase else {
-                    self.encrypt_batch_summary =
+                    self.encrypt.batch_summary =
                         Some(OpStatus::Err("Encryption state was lost.".to_owned()));
                     return;
                 };
@@ -125,7 +253,7 @@ impl PqfileApp {
                     webauthn_secret: Some(secret),
                 });
             }
-            Err(msg) => self.encrypt_batch_summary = Some(OpStatus::Err(msg)),
+            Err(msg) => self.encrypt.batch_summary = Some(OpStatus::Err(msg)),
         }
     }
 
@@ -134,63 +262,29 @@ impl PqfileApp {
     /// already loaded in memory (FIDO2 derivation happens later, per-batch,
     /// on the worker thread).
     fn build_encrypt_target(&self) -> Result<EncryptTarget, String> {
-        match self.encrypt_mode {
+        match self.encrypt.mode {
             EncryptMode::PublicKey => {
-                if self.encrypt_recipients.is_empty() {
+                if self.encrypt.recipients.is_empty() {
                     return Err("Add at least one recipient.".to_owned());
                 }
                 Ok(EncryptTarget::PublicKeys(
-                    self.encrypt_recipients
+                    self.encrypt
+                        .recipients
                         .iter()
                         .map(|r| r.pem.clone())
                         .collect(),
                 ))
             }
             EncryptMode::Passphrase => {
-                if self.encrypt_passphrase.is_empty() {
+                if self.encrypt.passphrase.is_empty() {
                     return Err("Enter a passphrase.".to_owned());
                 }
-                if *self.encrypt_passphrase != *self.encrypt_passphrase_confirm {
+                if *self.encrypt.passphrase != *self.encrypt.passphrase_confirm {
                     return Err("Passphrases do not match.".to_owned());
                 }
-                let (keyfile, fido2, webauthn) = match self.encrypt_second_factor {
-                    SecondFactorMode::None => (None, None, None),
-                    SecondFactorMode::Keyfile => {
-                        let Some(data) = self.encrypt_keyfile.data.clone() else {
-                            return Err("Choose a keyfile.".to_owned());
-                        };
-                        (Some(data), None, None)
-                    }
-                    SecondFactorMode::Fido2 => {
-                        let Some(path) = self.encrypt_fido2_enrollment.path.clone() else {
-                            return Err("Choose a FIDO2 enrollment file.".to_owned());
-                        };
-                        #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                        let pin = if self.encrypt_fido2_pin.is_empty() {
-                            None
-                        } else {
-                            Some(self.encrypt_fido2_pin.clone())
-                        };
-                        #[cfg(not(all(not(target_arch = "wasm32"), feature = "fido2")))]
-                        let pin: Option<Zeroizing<String>> = None;
-                        (None, Some((path, pin)), None)
-                    }
-                    SecondFactorMode::WebAuthnPrf => {
-                        let Some(data) = self.encrypt_webauthn_enrollment.data.clone() else {
-                            return Err("Choose a WebAuthn enrollment file.".to_owned());
-                        };
-                        let text = std::str::from_utf8(&data).map_err(|_| {
-                            "Could not read the WebAuthn enrollment file.".to_owned()
-                        })?;
-                        let enrollment = crate::webauthn::Enrollment::parse(text)?;
-                        (None, None, Some(enrollment))
-                    }
-                };
                 Ok(EncryptTarget::Passphrase {
-                    passphrase: self.encrypt_passphrase.clone(),
-                    keyfile,
-                    fido2,
-                    webauthn,
+                    passphrase: self.encrypt.passphrase.clone(),
+                    factors: self.encrypt.factor.inputs(true)?,
                 })
             }
         }
@@ -198,17 +292,16 @@ impl PqfileApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start_encrypt_job(&mut self, ctx: &egui::Context, target: EncryptTarget) {
-        use crate::types::EncryptJob;
         use std::sync::Mutex;
 
         let confirm = self.settings.confirm_overwrite;
-        let compress = self.encrypt_compress;
-        let compress_level = self.encrypt_compress_level;
-        let pad_recipients = self.encrypt_pad_recipients;
-        let pad = self.encrypt_pad;
-        let stealth = self.encrypt_stealth;
+        let compress = self.encrypt.compress;
+        let compress_level = self.encrypt.compress_level;
+        let pad_recipients = self.encrypt.pad_recipients;
+        let pad = self.encrypt.pad;
+        let stealth = self.encrypt.stealth;
         #[cfg(feature = "fec")]
-        let fec = self.encrypt_fec;
+        let fec = self.encrypt.fec;
         #[cfg(not(feature = "fec"))]
         let fec = false;
         #[cfg(feature = "audit")]
@@ -224,23 +317,17 @@ impl PqfileApp {
             Some(PathBuf::from(&self.settings.output_dir))
         };
         let files: Vec<(usize, String, Vec<u8>, Option<PathBuf>)> = self
-            .encrypt_files
+            .encrypt
+            .files
             .iter()
             .enumerate()
             .map(|(i, e)| (i, e.name.clone(), e.data.clone(), e.path.clone()))
             .collect();
         let total = files.len();
 
-        let job = Arc::new(Mutex::new(EncryptJob {
-            done: 0,
-            total,
-            results: Vec::new(),
-            finished: false,
-            current_file_bytes_done: 0,
-            current_file_bytes_total: 0,
-        }));
-        self.encrypt_batch_summary = None;
-        self.encrypt_job = Some(Arc::clone(&job));
+        let job = Arc::new(Mutex::new(crate::types::BatchJob::new(total)));
+        self.encrypt.batch_summary = None;
+        self.encrypt.job = Some(Arc::clone(&job));
 
         let ctx = ctx.clone();
         // Post-quantum crypto (esp. unoptimized debug builds) can use more
@@ -348,46 +435,47 @@ impl PqfileApp {
     #[cfg(target_arch = "wasm32")]
     fn run_encrypt_wasm(&mut self, target: ResolvedEncryptTarget) {
         let queue: Vec<(usize, String, Vec<u8>)> = self
-            .encrypt_files
+            .encrypt
+            .files
             .iter()
             .enumerate()
             .map(|(i, e)| (i, e.name.clone(), e.data.clone()))
             .collect();
-        self.encrypt_wasm_target = Some(target);
-        self.encrypt_wasm_total = queue.len();
-        self.encrypt_wasm_done = 0;
-        self.encrypt_wasm_queue = queue;
+        self.encrypt.wasm_target = Some(target);
+        self.encrypt.wasm_total = queue.len();
+        self.encrypt.wasm_done = 0;
+        self.encrypt.wasm_queue = queue;
     }
 
     // Called once per egui frame when the WASM queue is non-empty.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn tick_encrypt_wasm(&mut self, ctx: &egui::Context) {
-        if self.encrypt_wasm_queue.is_empty() {
+        if self.encrypt.wasm_queue.is_empty() {
             return;
         }
-        let (idx, name, data) = self.encrypt_wasm_queue.remove(0);
+        let (idx, name, data) = self.encrypt.wasm_queue.remove(0);
         // Browser limit: WASM addressing is 32-bit, so files ≥ 4 GiB cannot be processed.
         if data.len() > u32::MAX as usize {
-            if idx < self.encrypt_files.len() {
-                self.encrypt_files[idx].status = OpStatus::Err(format!(
+            if idx < self.encrypt.files.len() {
+                self.encrypt.files[idx].status = OpStatus::Err(format!(
                     "File too large for browser ({:.1} GiB). Use the desktop app (limit: 4 GiB).",
                     data.len() as f64 / 1_073_741_824.0
                 ));
             }
-            self.encrypt_wasm_done += 1;
+            self.encrypt.wasm_done += 1;
             ctx.request_repaint();
             return;
         }
         let out_name = format!("{name}.pqf");
         let original_size = data.len() as u64;
-        let pad_recipients = self.encrypt_pad_recipients;
-        let pad = self.encrypt_pad;
-        let stealth = self.encrypt_stealth;
+        let pad_recipients = self.encrypt.pad_recipients;
+        let pad = self.encrypt.pad;
+        let stealth = self.encrypt.stealth;
         #[cfg(feature = "fec")]
-        let fec = self.encrypt_fec;
+        let fec = self.encrypt.fec;
         #[cfg(not(feature = "fec"))]
         let fec = false;
-        let status = if let Some(target) = &self.encrypt_wasm_target {
+        let status = if let Some(target) = &self.encrypt.wasm_target {
             encrypt_entry(
                 target,
                 &data,
@@ -406,18 +494,19 @@ impl PqfileApp {
         } else {
             OpStatus::Err("Encryption target was not resolved.".to_owned())
         };
-        if idx < self.encrypt_files.len() {
-            self.encrypt_files[idx].status = status;
+        if idx < self.encrypt.files.len() {
+            self.encrypt.files[idx].status = status;
         }
-        self.encrypt_wasm_done += 1;
+        self.encrypt.wasm_done += 1;
 
-        if self.encrypt_wasm_queue.is_empty() {
+        if self.encrypt.wasm_queue.is_empty() {
             let ok = self
-                .encrypt_files
+                .encrypt
+                .files
                 .iter()
                 .filter(|e| matches!(e.status, OpStatus::Ok(_)))
                 .count();
-            let err = self.encrypt_files.len() - ok;
+            let err = self.encrypt.files.len() - ok;
             if err == 0 {
                 self.toasts.success(format!(
                     "{ok} file{} encrypted successfully.",
@@ -429,18 +518,20 @@ impl PqfileApp {
             // All done: apply auto-clear if every file succeeded.
             let all_ok = self.settings.auto_clear
                 && self
-                    .encrypt_files
+                    .encrypt
+                    .files
                     .iter()
                     .all(|e| matches!(e.status, OpStatus::Ok(_)));
             if all_ok {
-                self.encrypt_recipients.clear();
-                self.encrypt_files.clear();
-                self.encrypt_wasm_total = 0;
-                self.encrypt_wasm_done = 0;
-                self.encrypt_passphrase.zeroize();
-                self.encrypt_passphrase_confirm.zeroize();
+                self.encrypt.recipients.clear();
+                self.encrypt.files.clear();
+                self.encrypt.wasm_total = 0;
+                self.encrypt.wasm_done = 0;
+                self.encrypt.passphrase.zeroize();
+                self.encrypt.passphrase_confirm.zeroize();
+                self.encrypt.factor.wipe_secrets();
             }
-            self.encrypt_wasm_target = None;
+            self.encrypt.wasm_target = None;
         }
 
         ctx.request_repaint();
@@ -458,14 +549,19 @@ impl PqfileApp {
         ui.add_space(14.0);
 
         #[cfg(not(target_arch = "wasm32"))]
-        let job_running = self.encrypt_job.is_some();
+        let job_running = self.encrypt.job.is_some();
         #[cfg(target_arch = "wasm32")]
-        let job_running =
-            !self.encrypt_wasm_queue.is_empty() || self.encrypt_webauthn_derive_pending.is_some();
+        let job_running = !self.encrypt.wasm_queue.is_empty() || {
+            #[cfg(feature = "webauthn-prf")]
+            let waiting = self.encrypt.webauthn_derive_pending.is_some();
+            #[cfg(not(feature = "webauthn-prf"))]
+            let waiting = false;
+            waiting
+        };
 
         crate::widgets::seg_tabs(
             ui,
-            &mut self.encrypt_mode,
+            &mut self.encrypt.mode,
             &[
                 ("Public Key", EncryptMode::PublicKey),
                 ("Passphrase", EncryptMode::Passphrase),
@@ -473,15 +569,15 @@ impl PqfileApp {
             dark,
         );
 
-        match self.encrypt_mode {
+        match self.encrypt.mode {
             EncryptMode::PublicKey => {
                 match self.show_recipients_card(ui, dark, job_running) {
                     ListAction::Remove(i) => {
-                        self.encrypt_recipients.remove(i);
+                        self.encrypt.recipients.remove(i);
                     }
                     ListAction::ClearAll => {
-                        self.encrypt_recipients.clear();
-                        self.encrypt_batch_summary = None;
+                        self.encrypt.recipients.clear();
+                        self.encrypt.batch_summary = None;
                     }
                     ListAction::None => {}
                 }
@@ -490,25 +586,25 @@ impl PqfileApp {
             EncryptMode::Passphrase => {
                 self.show_encrypt_passphrase_card(ui, dark, job_running);
                 ui.add_space(14.0);
-                self.show_encrypt_second_factor_card(ui, dark, job_running);
+                self.show_second_factor_card(ui, dark, job_running, true);
                 ui.add_space(14.0);
             }
         }
 
         match self.show_files_card(ui, dark, job_running) {
             ListAction::Remove(i) => {
-                self.encrypt_files.remove(i);
+                self.encrypt.files.remove(i);
             }
             ListAction::ClearAll => {
-                self.encrypt_files.clear();
-                self.encrypt_batch_summary = None;
+                self.encrypt.files.clear();
+                self.encrypt.batch_summary = None;
             }
             ListAction::None => {}
         }
         ui.add_space(14.0);
 
         #[cfg(not(target_arch = "wasm32"))]
-        if self.encrypt_mode == EncryptMode::PublicKey {
+        if self.encrypt.mode == EncryptMode::PublicKey {
             self.show_compress_card(ui, dark);
         }
 
@@ -518,11 +614,11 @@ impl PqfileApp {
         self.show_encrypt_progress(ui, dark);
 
         // Batch summary after job completes
-        if let Some(summary) = self.encrypt_batch_summary.clone() {
+        if let Some(summary) = self.encrypt.batch_summary.clone() {
             show_status(ui, &summary, dark);
         }
 
-        let first_err = self.encrypt_files.iter().find_map(|e| {
+        let first_err = self.encrypt.files.iter().find_map(|e| {
             if let OpStatus::Err(m) = &e.status {
                 Some(m.as_str())
             } else {
@@ -535,7 +631,7 @@ impl PqfileApp {
 
         // ── Watchfolder section (native only, public-key mode only) ──────────
         #[cfg(not(target_arch = "wasm32"))]
-        if self.encrypt_mode == EncryptMode::PublicKey {
+        if self.encrypt.mode == EncryptMode::PublicKey {
             self.show_watchfolder_section(ui, dark);
         }
     }
@@ -545,28 +641,28 @@ impl PqfileApp {
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             ui.add_enabled(
                 !job_running,
-                egui::TextEdit::singleline(&mut *self.encrypt_passphrase)
+                egui::TextEdit::singleline(&mut *self.encrypt.passphrase)
                     .hint_text("Enter passphrase…")
-                    .password(!self.encrypt_passphrase_visible)
+                    .password(!self.encrypt.passphrase_visible)
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_enabled(
                     !job_running,
-                    egui::TextEdit::singleline(&mut *self.encrypt_passphrase_confirm)
+                    egui::TextEdit::singleline(&mut *self.encrypt.passphrase_confirm)
                         .hint_text("Confirm passphrase…")
-                        .password(!self.encrypt_passphrase_visible)
+                        .password(!self.encrypt.passphrase_visible)
                         .desired_width(ui.available_width() - 60.0),
                 );
                 if ui
-                    .checkbox(&mut self.encrypt_passphrase_visible, "show")
+                    .checkbox(&mut self.encrypt.passphrase_visible, "show")
                     .changed()
                 {}
             });
-            if !self.encrypt_passphrase.is_empty()
-                && !self.encrypt_passphrase_confirm.is_empty()
-                && *self.encrypt_passphrase != *self.encrypt_passphrase_confirm
+            if !self.encrypt.passphrase.is_empty()
+                && !self.encrypt.passphrase_confirm.is_empty()
+                && *self.encrypt.passphrase != *self.encrypt.passphrase_confirm
             {
                 ui.add_space(4.0);
                 ui.label(
@@ -585,88 +681,6 @@ impl PqfileApp {
             .size(11.5)
             .color(c_subtext(dark)),
         );
-    }
-
-    fn show_encrypt_second_factor_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        dark: bool,
-        job_running: bool,
-    ) {
-        section_label(ui, "SECOND FACTOR (OPTIONAL)", dark);
-        card(ui, c_card(dark), c_surface1(dark), |ui| {
-            ui.add_enabled_ui(!job_running, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.encrypt_second_factor,
-                        SecondFactorMode::None,
-                        "None",
-                    );
-                    ui.selectable_value(
-                        &mut self.encrypt_second_factor,
-                        SecondFactorMode::Keyfile,
-                        "Keyfile",
-                    );
-                    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                    ui.selectable_value(
-                        &mut self.encrypt_second_factor,
-                        SecondFactorMode::Fido2,
-                        "FIDO2 token",
-                    );
-                    // Disabled for now: real-world browser/OS support for the
-                    // WebAuthn PRF extension is still too inconsistent to be
-                    // usable (verified firsthand - Windows Hello via Edge
-                    // registers but doesn't return a PRF output, Firefox
-                    // fails registration outright, Bitwarden's passkey
-                    // provider doesn't implement PRF at all). The
-                    // implementation itself is complete and spec-correct;
-                    // flip this back on once the ecosystem catches up.
-                    #[cfg(target_arch = "wasm32")]
-                    ui.add_enabled_ui(false, |ui| {
-                        ui.selectable_value(
-                            &mut self.encrypt_second_factor,
-                            SecondFactorMode::WebAuthnPrf,
-                            "Passkey",
-                        )
-                    })
-                    .inner
-                    .on_hover_text(
-                        "Under implementation: browser/OS support for passkey-based \
-                         encryption (WebAuthn PRF) is still too inconsistent to enable yet.",
-                    );
-                });
-                match self.encrypt_second_factor {
-                    SecondFactorMode::None => {}
-                    SecondFactorMode::Keyfile => {
-                        ui.add_space(6.0);
-                        crate::widgets::file_row(
-                            ui,
-                            "Keyfile (any non-empty file)",
-                            &mut self.encrypt_keyfile,
-                            "",
-                            &[],
-                            dark,
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Decryption will require this exact file's bytes in addition \
-                                 to the passphrase.",
-                            )
-                            .size(11.5)
-                            .color(c_subtext(dark)),
-                        );
-                    }
-                    SecondFactorMode::Fido2 => {
-                        #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                        self.show_encrypt_fido2_second_factor(ui, dark);
-                    }
-                    SecondFactorMode::WebAuthnPrf => {
-                        #[cfg(target_arch = "wasm32")]
-                        self.show_encrypt_webauthn_second_factor(ui, dark);
-                    }
-                }
-            });
-        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -698,7 +712,7 @@ impl PqfileApp {
                         .color(c_subtext(dark)),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.watch_dir)
+                    egui::TextEdit::singleline(&mut self.encrypt.watch_dir)
                         .hint_text("/path/to/folder")
                         .desired_width((row_w - 80.0).max(50.0)),
                 );
@@ -713,14 +727,14 @@ impl PqfileApp {
                         .set_title("Choose folder to watch")
                         .pick_folder()
                     {
-                        self.watch_dir = p.to_string_lossy().into_owned();
+                        self.encrypt.watch_dir = p.to_string_lossy().into_owned();
                     }
                 }
             });
-            if !self.watch_log.is_empty() {
+            if !self.encrypt.watch_log.is_empty() {
                 ui.add_space(4.0);
                 scrollable_list(ui, "encrypt_watch_log", 80.0, c_card(dark), |ui| {
-                    for entry in self.watch_log.iter().rev().take(50) {
+                    for entry in self.encrypt.watch_log.iter().rev().take(50) {
                         let (prefix, color) = match entry.level {
                             crate::types::WatchLogLevel::Ok => ('✔', c_green(dark)),
                             crate::types::WatchLogLevel::Warn => ('⚠', c_yellow(dark)),
@@ -737,8 +751,8 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let can_start = !self.watch_dir.is_empty() && !self.encrypt_recipients.is_empty();
-        if self.watch_active {
+        let can_start = !self.encrypt.watch_dir.is_empty() && !self.encrypt.recipients.is_empty();
+        if self.encrypt.watch_active {
             if ui
                 .add(
                     egui::Button::new(
@@ -756,7 +770,7 @@ impl PqfileApp {
             }
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("Watching: {}", self.watch_dir))
+                RichText::new(format!("Watching: {}", self.encrypt.watch_dir))
                     .size(12.0)
                     .color(c_overlay(dark)),
             );
@@ -801,7 +815,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "CA verifying key (only needed for certificate recipients)",
-                &mut self.encrypt_ca_key,
+                &mut self.encrypt.ca_key,
                 "PEM",
                 &["pem"],
                 dark,
@@ -810,14 +824,14 @@ impl PqfileApp {
             file_row(
                 ui,
                 "CA revocation list (optional)",
-                &mut self.encrypt_ca_revocations,
+                &mut self.encrypt.ca_revocations,
                 "PEM",
                 &["pem"],
                 dark,
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let n = self.encrypt_recipients.len();
+                let n = self.encrypt.recipients.len();
                 if n == 0 {
                     ui.label(
                         RichText::new(
@@ -846,9 +860,9 @@ impl PqfileApp {
                             )
                             .clicked()
                     {
-                        pick_file(Arc::clone(&self.encrypt_pubkey.pending), "PEM", &["pem"]);
+                        pick_file(Arc::clone(&self.encrypt.pubkey.pending), "PEM", &["pem"]);
                     }
-                    let n = self.encrypt_recipients.len();
+                    let n = self.encrypt.recipients.len();
                     if !job_running
                         && n > 0
                         && ui
@@ -864,7 +878,7 @@ impl PqfileApp {
                     }
                 });
             });
-            if self.encrypt_recipients.len() > 1 {
+            if self.encrypt.recipients.len() > 1 {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
@@ -877,12 +891,12 @@ impl PqfileApp {
                     .color(c_overlay(dark)),
                 );
             }
-            if !self.encrypt_recipients.is_empty() {
+            if !self.encrypt.recipients.is_empty() {
                 ui.add_space(6.0);
                 #[cfg(target_arch = "wasm32")]
                 let mut remember_idx: Option<usize> = None;
                 scrollable_list(ui, "encrypt_recipients", 154.0, c_card(dark), |ui| {
-                    for (i, r) in self.encrypt_recipients.iter().enumerate() {
+                    for (i, r) in self.encrypt.recipients.iter().enumerate() {
                         let remove = recipient_row(ui, &r.variant_name, &r.name, job_running, dark);
                         if remove && matches!(action, ListAction::None) {
                             action = ListAction::Remove(i);
@@ -912,17 +926,17 @@ impl PqfileApp {
                 });
                 #[cfg(target_arch = "wasm32")]
                 if let Some(i) = remember_idx {
-                    if let Some(r) = self.encrypt_recipients.get(i) {
+                    if let Some(r) = self.encrypt.recipients.get(i) {
                         let label = r.name.clone();
                         let pem = r.pem.clone();
-                        if !self.wasm_saved_pubkeys.iter().any(|(_, p)| p == &pem) {
-                            self.wasm_saved_pubkeys.push((label, pem));
+                        if !self.keys.wasm_saved_pubkeys.iter().any(|(_, p)| p == &pem) {
+                            self.keys.wasm_saved_pubkeys.push((label, pem));
                         }
                     }
                 }
             }
         });
-        show_status(ui, &self.encrypt_recipient_error, dark);
+        show_status(ui, &self.encrypt.recipient_error, dark);
         action
     }
 
@@ -931,14 +945,14 @@ impl PqfileApp {
         section_label(ui, "FILES TO ENCRYPT", dark);
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             ui.horizontal(|ui| {
-                if self.encrypt_files.is_empty() {
+                if self.encrypt.files.is_empty() {
                     ui.label(
                         RichText::new("No files added. Browse or drag and drop")
                             .size(13.0)
                             .color(c_overlay(dark)),
                     );
                 } else {
-                    let n = self.encrypt_files.len();
+                    let n = self.encrypt.files.len();
                     ui.label(
                         RichText::new(format!("{n} file{}", if n == 1 { "" } else { "s" }))
                             .size(13.0)
@@ -956,7 +970,7 @@ impl PqfileApp {
                             )
                             .clicked()
                     {
-                        pick_files(Arc::clone(&self.encrypt_batch_pending));
+                        pick_files(Arc::clone(&self.encrypt.batch_pending));
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if !job_running
@@ -972,10 +986,10 @@ impl PqfileApp {
                             .on_hover_text("Recursively add every file inside a folder")
                             .clicked()
                     {
-                        pick_folder_files(Arc::clone(&self.encrypt_batch_pending));
+                        pick_folder_files(Arc::clone(&self.encrypt.batch_pending));
                     }
                     if !job_running
-                        && !self.encrypt_files.is_empty()
+                        && !self.encrypt.files.is_empty()
                         && ui
                             .add(
                                 egui::Button::new(
@@ -989,10 +1003,10 @@ impl PqfileApp {
                     }
                 });
             });
-            if !self.encrypt_files.is_empty() {
+            if !self.encrypt.files.is_empty() {
                 ui.add_space(6.0);
                 scrollable_list(ui, "encrypt_files", 154.0, c_card(dark), |ui| {
-                    for (i, entry) in self.encrypt_files.iter().enumerate() {
+                    for (i, entry) in self.encrypt.files.iter().enumerate() {
                         let remove =
                             file_entry_row(ui, &entry.name, &entry.status, job_running, dark);
                         if remove && matches!(action, ListAction::None) {
@@ -1033,7 +1047,7 @@ impl PqfileApp {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_default();
-                            self.encrypt_files.push(crate::types::MultiFileEntry {
+                            self.encrypt.files.push(crate::types::MultiFileEntry {
                                 name,
                                 data,
                                 path: Some(p),
@@ -1049,13 +1063,13 @@ impl PqfileApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn show_compress_card(&mut self, ui: &mut egui::Ui, dark: bool) {
-        let single_recipient = self.encrypt_recipients.len() == 1;
-        let multi_recipient = self.encrypt_recipients.len() > 1;
+        let single_recipient = self.encrypt.recipients.len() == 1;
+        let multi_recipient = self.encrypt.recipients.len() > 1;
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             ui.horizontal(|ui| {
                 ui.add_enabled(
                     single_recipient,
-                    egui::Checkbox::new(&mut self.encrypt_compress, ""),
+                    egui::Checkbox::new(&mut self.encrypt.compress, ""),
                 );
                 let compress_lbl = ui.label(
                     RichText::new("Compress before encrypting (zstd, single recipient only)")
@@ -1073,10 +1087,10 @@ impl PqfileApp {
                          keyed slots.",
                     );
                 }
-                if single_recipient && self.encrypt_compress {
+                if single_recipient && self.encrypt.compress {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(
-                            egui::Slider::new(&mut self.encrypt_compress_level, 1..=22).text(""),
+                            egui::Slider::new(&mut self.encrypt.compress_level, 1..=22).text(""),
                         )
                         .on_hover_text(
                             "Compression level (1=fastest, 22=best; levels 20-22 are very slow)",
@@ -1089,7 +1103,7 @@ impl PqfileApp {
             ui.horizontal(|ui| {
                 ui.add_enabled(
                     multi_recipient,
-                    egui::Checkbox::new(&mut self.encrypt_pad_recipients, ""),
+                    egui::Checkbox::new(&mut self.encrypt.pad_recipients, ""),
                 );
                 ui.label(
                     RichText::new(
@@ -1115,10 +1129,10 @@ impl PqfileApp {
     /// builds (unlike compression, neither depends on platform-specific
     /// crates), so this is a separate card from `show_compress_card`.
     fn show_padding_stealth_card(&mut self, ui: &mut egui::Ui, dark: bool) {
-        let single_recipient = self.encrypt_recipients.len() == 1;
-        let multi_recipient = self.encrypt_recipients.len() > 1;
+        let single_recipient = self.encrypt.recipients.len() == 1;
+        let multi_recipient = self.encrypt.recipients.len() > 1;
         #[cfg(not(target_arch = "wasm32"))]
-        let compress_active = self.encrypt_compress;
+        let compress_active = self.encrypt.compress;
         #[cfg(target_arch = "wasm32")]
         let compress_active = false;
 
@@ -1127,7 +1141,7 @@ impl PqfileApp {
 
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             ui.horizontal(|ui| {
-                ui.add_enabled(pad_enabled, egui::Checkbox::new(&mut self.encrypt_pad, ""));
+                ui.add_enabled(pad_enabled, egui::Checkbox::new(&mut self.encrypt.pad, ""));
                 ui.label(
                     RichText::new("Pad plaintext length (hides exact file size)")
                         .size(13.0)
@@ -1150,7 +1164,7 @@ impl PqfileApp {
             ui.horizontal(|ui| {
                 ui.add_enabled(
                     stealth_enabled,
-                    egui::Checkbox::new(&mut self.encrypt_stealth, ""),
+                    egui::Checkbox::new(&mut self.encrypt.stealth, ""),
                 );
                 let stealth_lbl = ui.label(
                     RichText::new("Stealth mode (no magic bytes, single recipient only)")
@@ -1168,7 +1182,7 @@ impl PqfileApp {
                      there is nothing left on the file to auto-detect this.",
                 );
             });
-            if multi_recipient && self.encrypt_stealth {
+            if multi_recipient && self.encrypt.stealth {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
@@ -1182,7 +1196,7 @@ impl PqfileApp {
             {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.add(egui::Checkbox::new(&mut self.encrypt_fec, ""));
+                    ui.add(egui::Checkbox::new(&mut self.encrypt.fec, ""));
                     ui.label(
                         RichText::new("Error-correction sidecar (cold-storage resilience)")
                             .size(13.0)
@@ -1204,13 +1218,13 @@ impl PqfileApp {
     }
 
     fn show_encrypt_button(&mut self, ui: &mut egui::Ui, dark: bool, job_running: bool) {
-        let n = self.encrypt_files.len();
+        let n = self.encrypt.files.len();
         // Mirrors build_encrypt_target's own per-mode validation: Passphrase
         // mode has no recipient list at all, so gating on encrypt_recipients
         // unconditionally left the button permanently disabled in that mode.
-        let target_ready = match self.encrypt_mode {
-            EncryptMode::PublicKey => !self.encrypt_recipients.is_empty(),
-            EncryptMode::Passphrase => !self.encrypt_passphrase.is_empty(),
+        let target_ready = match self.encrypt.mode {
+            EncryptMode::PublicKey => !self.encrypt.recipients.is_empty(),
+            EncryptMode::Passphrase => !self.encrypt.passphrase.is_empty(),
         };
         let ready = target_ready && n > 0 && !job_running;
         let btn_label = if n == 0 {
@@ -1243,7 +1257,7 @@ impl PqfileApp {
         });
         if !ready && !job_running {
             ui.add_space(4.0);
-            let hint = match self.encrypt_mode {
+            let hint = match self.encrypt.mode {
                 EncryptMode::PublicKey => {
                     "Add at least one recipient key and one file to continue."
                 }
@@ -1256,7 +1270,7 @@ impl PqfileApp {
         // Output path preview for first file (native only).
         #[cfg(not(target_arch = "wasm32"))]
         if ready {
-            if let Some(first) = self.encrypt_files.first() {
+            if let Some(first) = self.encrypt.files.first() {
                 let out_name = format!("{}.pqf", first.name);
                 let preview: String = if self.settings.output_dir.is_empty() {
                     if let Some(ref p) = first.path {
@@ -1291,7 +1305,7 @@ impl PqfileApp {
 
     fn show_encrypt_progress(&self, ui: &mut egui::Ui, dark: bool) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(job) = &self.encrypt_job {
+        if let Some(job) = &self.encrypt.job {
             if let Ok(g) = job.try_lock() {
                 let fraction = if g.total > 0 {
                     g.done as f32 / g.total as f32
@@ -1315,15 +1329,15 @@ impl PqfileApp {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        if self.encrypt_wasm_total > 0 {
-            let fraction = self.encrypt_wasm_done as f32 / self.encrypt_wasm_total as f32;
+        if self.encrypt.wasm_total > 0 {
+            let fraction = self.encrypt.wasm_done as f32 / self.encrypt.wasm_total as f32;
             ui.add_space(10.0);
-            ui.add(egui::ProgressBar::new(fraction).animate(!self.encrypt_wasm_queue.is_empty()));
+            ui.add(egui::ProgressBar::new(fraction).animate(!self.encrypt.wasm_queue.is_empty()));
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
                     "Encrypting… {}/{}",
-                    self.encrypt_wasm_done, self.encrypt_wasm_total
+                    self.encrypt.wasm_done, self.encrypt.wasm_total
                 ))
                 .size(12.0)
                 .color(c_subtext(dark)),
@@ -1364,7 +1378,7 @@ pub(crate) enum ResolvedEncryptTarget {
     PublicKeys(Vec<String>),
     Passphrase {
         passphrase: Zeroizing<String>,
-        keyfile: Option<Vec<u8>>,
+        keyfile: Option<Zeroizing<Vec<u8>>>,
         fido2_secret: Option<Zeroizing<[u8; 32]>>,
         webauthn_secret: Option<Zeroizing<[u8; 32]>>,
     },
@@ -1374,31 +1388,17 @@ pub(crate) enum ResolvedEncryptTarget {
 /// the FIDO2 secret (a blocking hardware touch) at most once regardless of
 /// how many files the batch contains.
 ///
-/// Never called with `webauthn: Some(_)`: deriving a WebAuthn PRF secret is
-/// an async browser call, so `handle_encrypt_all`'s wasm branch intercepts
-/// that case before this function runs (see `poll_encrypt_webauthn`), the
-/// same way this function is never called at all with a `Fido2` variant on
-/// wasm (no backend exists there to call `derive_fido2_secret` against).
+/// Never called with a WebAuthn enrollment present: deriving a WebAuthn PRF
+/// secret is an async browser call, so `handle_encrypt_all`'s wasm branch
+/// intercepts that case before this function runs (see `poll_encrypt_webauthn`).
 fn resolve_encrypt_target(target: EncryptTarget) -> Result<ResolvedEncryptTarget, String> {
     match target {
         EncryptTarget::PublicKeys(pems) => Ok(ResolvedEncryptTarget::PublicKeys(pems)),
         EncryptTarget::Passphrase {
             passphrase,
-            keyfile,
-            fido2,
-            webauthn,
+            factors,
         } => {
-            debug_assert!(
-                webauthn.is_none(),
-                "webauthn second factor must be resolved asynchronously before resolve_encrypt_target"
-            );
-            let fido2_secret = match fido2 {
-                None => None,
-                Some((path, pin)) => Some(derive_fido2_secret(
-                    &path,
-                    pin.as_deref().map(String::as_str),
-                )?),
-            };
+            let (keyfile, fido2_secret) = factors.resolve()?;
             Ok(ResolvedEncryptTarget::Passphrase {
                 passphrase,
                 keyfile,
@@ -1406,26 +1406,6 @@ fn resolve_encrypt_target(target: EncryptTarget) -> Result<ResolvedEncryptTarget
                 webauthn_secret: None,
             })
         }
-    }
-}
-
-/// Derives a FIDO2 `hmac-secret` output for `enrollment_path`, or fails with a
-/// clear message when this build has no FIDO2 backend. `encrypt_second_factor`
-/// can only be set to `Fido2` when the UI actually offers that option (native,
-/// `fido2` feature), so the `unreachable!` below is provably dead in every
-/// other build, but still has to type-check without the dependency present.
-pub(crate) fn derive_fido2_secret(
-    path: &std::path::Path,
-    pin: Option<&str>,
-) -> Result<Zeroizing<[u8; 32]>, String> {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-    {
-        crate::fido2::derive_secret(path, pin).map_err(|e| e.to_string())
-    }
-    #[cfg(not(all(not(target_arch = "wasm32"), feature = "fido2")))]
-    {
-        let _ = (path, pin);
-        unreachable!("Fido2 second factor selected without the fido2 feature/target")
     }
 }
 
@@ -1492,38 +1472,25 @@ fn encrypt_entry(
         } => {
             let mut reader = padded_reader(data, original_size, pad);
             let mut out = Vec::new();
-            let result = if let Some(kf) = keyfile {
-                encrypt::encrypt_stream_passphrase_keyfile(
-                    passphrase,
-                    kf,
-                    original_size,
-                    &mut *reader,
-                    &mut out,
-                )
+            let factor = if let Some(kf) = keyfile {
+                pqfile::SecondFactor::Keyfile(kf)
             } else if let Some(hs) = fido2_secret {
-                encrypt::encrypt_stream_passphrase_fido2(
-                    passphrase,
-                    hs,
-                    original_size,
-                    &mut *reader,
-                    &mut out,
-                )
+                pqfile::SecondFactor::Fido2(hs)
             } else if let Some(p) = webauthn_secret {
-                encrypt::encrypt_stream_passphrase_webauthn_prf(
-                    passphrase,
-                    p,
-                    original_size,
-                    &mut *reader,
-                    &mut out,
-                )
+                pqfile::SecondFactor::WebauthnPrf(p)
             } else {
-                encrypt::encrypt_stream_passphrase(
-                    passphrase,
-                    original_size,
-                    &mut *reader,
-                    &mut out,
-                )
+                pqfile::SecondFactor::None
             };
+            let result = encrypt::encrypt_stream_passphrase_with_factor(
+                passphrase,
+                factor,
+                pqfile::KDF_DEFAULT_M_KIB,
+                pqfile::KDF_DEFAULT_T_COST,
+                pqfile::KDF_DEFAULT_P_COST,
+                original_size,
+                &mut *reader,
+                &mut out,
+            );
             return match result {
                 Ok(()) => {
                     #[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]

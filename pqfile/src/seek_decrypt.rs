@@ -32,17 +32,12 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use chacha20poly1305::{
-    aead::{AeadInOut, Tag},
-    ChaCha20Poly1305,
-};
+use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::Zeroizing;
 
 use crate::decrypt::decapsulate_stream_init;
 use crate::error::PqfileError;
-use crate::format::{
-    chunk_nonce, make_chunk_aad, version_layout, BASE_NONCE_LEN, MAGIC, VERSION_V3, VERSION_V5,
-};
+use crate::format::{open_chunk, version_layout, BASE_NONCE_LEN, MAGIC, VERSION_V3, VERSION_V5};
 
 /// Random-access decryptor for v3/v5 `.pqf` files. See the module docs for
 /// the authentication tradeoff this makes versus the sequential decrypt
@@ -213,19 +208,15 @@ impl<R: Read + Seek> SeekableDecryptor<R> {
         let mut buf = vec![0u8; ct_len];
         self.reader.read_exact(&mut buf).map_err(PqfileError::Io)?;
 
-        let pt_len = ct_len - 16;
-        let tag: Tag<ChaCha20Poly1305> = buf[pt_len..ct_len].try_into().expect("16-byte tag");
-        let cn = chunk_nonce(&self.base_nonce, index);
-        let (aad_buf, aad_len) = make_chunk_aad(index, is_last, &self.key_commitment);
-
-        self.cipher
-            .decrypt_inout_detached(
-                cn.as_slice().try_into().expect("12-byte nonce"),
-                &aad_buf[..aad_len],
-                (&mut buf[..pt_len]).into(),
-                &tag,
-            )
-            .map_err(|_| PqfileError::DecryptionFailure)?;
+        let pt_len = open_chunk(
+            &self.cipher,
+            &self.base_nonce,
+            index,
+            is_last,
+            &self.key_commitment,
+            &mut buf,
+        )
+        .map_err(|_| PqfileError::DecryptionFailure)?;
         buf.truncate(pt_len);
         Ok(Zeroizing::new(buf))
     }

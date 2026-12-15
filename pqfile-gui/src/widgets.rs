@@ -445,7 +445,12 @@ pub(crate) fn pick_folder_pqf(pending: BatchPending) {
             .pick_folder()
         {
             let mut batch: Vec<PickedFile> = Vec::new();
-            walk_dir_pqf(&root, &root, &mut batch);
+            walk_dir(
+                &root,
+                &root,
+                &|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pqf")),
+                &mut batch,
+            );
             if !batch.is_empty() {
                 *pending.lock().unwrap() = Some(batch);
             }
@@ -456,20 +461,55 @@ pub(crate) fn pick_folder_pqf(pending: BatchPending) {
     let _ = pending;
 }
 
+/// Opens a folder picker and recursively collects every file inside it.
+/// Each file's `name` is its path relative to the chosen folder (e.g. `subdir/photo.jpg`),
+/// so the folder hierarchy is preserved when writing output files.
 #[cfg(not(target_arch = "wasm32"))]
-fn walk_dir_pqf(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<PickedFile>) {
+pub(crate) fn pick_folder_files(pending: BatchPending) {
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        if let Some(root) = rfd::FileDialog::new()
+            .set_title("Select folder to encrypt")
+            .pick_folder()
+        {
+            let mut batch: Vec<PickedFile> = Vec::new();
+            walk_dir(&root, &root, &|_| true, &mut batch);
+            if !batch.is_empty() {
+                *pending.lock().unwrap() = Some(batch);
+            }
+        }
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let _ = pending; // folder picking not available in browsers
+}
+
+/// Recursively walks `dir`, collecting the files that pass `keep`, named by
+/// their path relative to `root` (so `subdir/file.txt` is distinguishable from
+/// a top-level `file.txt`).
+///
+/// Symlinks are skipped, files and directories alike, matching the CLI's
+/// `collect_files`: following a directory link could loop forever (unbounded
+/// recursion) and a file link could pull in data from outside the folder the
+/// user picked.
+#[cfg(not(target_arch = "wasm32"))]
+fn walk_dir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    keep: &dyn Fn(&std::path::Path) -> bool,
+    out: &mut Vec<PickedFile>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            walk_dir_pqf(root, &path, out);
-        } else if path
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("pqf"))
-            .unwrap_or(false)
-        {
+        if ft.is_dir() {
+            walk_dir(root, &path, keep, out);
+        } else if ft.is_file() && keep(&path) {
             if let Ok(data) = std::fs::read(&path) {
                 let name = path
                     .strip_prefix(root)
@@ -490,58 +530,15 @@ fn walk_dir_pqf(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<Pic
     }
 }
 
-/// Opens a folder picker and recursively collects every file inside it.
-/// Each file's `name` is its path relative to the chosen folder (e.g. `subdir/photo.jpg`),
-/// so the folder hierarchy is preserved when writing output files.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn pick_folder_files(pending: BatchPending) {
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(move || {
-        if let Some(root) = rfd::FileDialog::new()
-            .set_title("Select folder to encrypt")
-            .pick_folder()
-        {
-            let mut batch: Vec<PickedFile> = Vec::new();
-            walk_dir_recursive(&root, &root, &mut batch);
-            if !batch.is_empty() {
-                *pending.lock().unwrap() = Some(batch);
-            }
-        }
-    });
-
-    #[cfg(target_arch = "wasm32")]
-    let _ = pending; // folder picking not available in browsers
-}
-
-/// Recursively walks `dir`, collecting all files relative to `root`.
-#[cfg(not(target_arch = "wasm32"))]
-fn walk_dir_recursive(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<PickedFile>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_dir_recursive(root, &path, out);
-        } else if let Ok(data) = std::fs::read(&path) {
-            // Use the relative path as the display name so `subdir/file.txt` is
-            // distinguishable from a top-level `file.txt`.
-            let name = path
-                .strip_prefix(root)
-                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| {
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                });
-            out.push(PickedFile {
-                name,
-                data,
-                path: Some(path),
-                error: None,
-            });
-        }
-    }
+/// Takes a passphrase out of its text field for one operation, leaving the
+/// field empty: the secret's only buffer moves into the returned
+/// `Zeroizing<String>` (wiped when the operation drops it) rather than being
+/// copied, so nothing lingers in the field afterwards, whether the operation
+/// then succeeds or fails. `None` when the field was empty (an unencrypted
+/// key).
+pub(crate) fn take_passphrase(field: &mut Zeroizing<String>) -> Option<Zeroizing<String>> {
+    let pp = std::mem::take(field);
+    (!pp.is_empty()).then_some(pp)
 }
 
 /// A single-row passphrase input with a show/hide toggle (eye icon).
@@ -675,47 +672,17 @@ pub(crate) fn reveal_button_if_ok(
     }
 }
 
-/// Writes `data` to `path` atomically via a temp file in the same directory,
-/// synced and renamed into place, so a crash or full disk mid-write can never
-/// leave `path` truncated or corrupted (mirrors the CLI's `AtomicOutput`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let pid = std::process::id();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-    tmp_name.push(format!(".{pid}-{ts}.tmp"));
-    let tmp = path.with_file_name(tmp_name);
-    let write_result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()
-    })();
-    match write_result {
-        Ok(()) => std::fs::rename(&tmp, path),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
-/// Like [`atomic_write`], but for private key material: the temp file is
-/// created already restricted to its owner (mode 0600 on Unix, an owner-only
-/// ACL on Windows applied while it is still empty) rather than at the
-/// process's default create permissions. `atomic_write` alone is not
+/// Like the library's [`pqfile::atomic_output::write_atomic`] (what every
+/// non-secret GUI write goes through), but for private key material: the
+/// temp file is created already restricted to its owner (mode 0600 on Unix,
+/// an owner-only ACL on Windows applied while it is still empty) rather than
+/// at the process's default create permissions. `write_atomic` alone is not
 /// sufficient for a private key - a typical Unix umask (022) would leave the
 /// renamed-into-place file world-readable even when it's replacing a key the
 /// core library originally wrote at 0600 (SSH import, expiry rewriting, and
 /// in-place passphrase changes all rewrite an existing private key file this
 /// way). Every GUI code path that writes private key or Shamir share bytes to
-/// disk should call this instead of `atomic_write`.
+/// disk should call this instead of `write_atomic`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     // One implementation for the whole workspace: on Windows the library's
@@ -774,7 +741,7 @@ fn save_result_impl(
         let written = if private {
             atomic_write_private(&path, data)
         } else {
-            atomic_write(&path, data)
+            pqfile::atomic_output::write_atomic(&path, data)
         };
         match written {
             Ok(()) => OpStatus::Ok(format!("Saved ->  {}", path.display())),
@@ -1078,7 +1045,7 @@ mod tests {
     }
 
     /// Regression for the finding this function fixes: rewriting an existing
-    /// 0600 private key through the generic `atomic_write` (as SSH import,
+    /// 0600 private key through the generic `write_atomic` (as SSH import,
     /// expiry rewriting, and repassphrase used to) silently downgraded it to
     /// the process umask - typically 0644. `atomic_write_private` must not.
     #[cfg(all(not(target_arch = "wasm32"), unix))]

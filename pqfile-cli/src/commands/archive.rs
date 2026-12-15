@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use pqfile::error::PqfileError;
 use pqfile::{archive, revoke};
 
-use crate::io_util::{ensure_overwrite_allowed, open_reader, terminal_safe, AtomicOutput};
+use crate::io_util::{ensure_overwrite_allowed, open_reader, terminal_safe, AtomicFileWriter};
 use crate::json_util::{json_object, json_str, kv_raw, kv_str};
 use crate::prompts::maybe_prompt_passphrase;
 
@@ -141,7 +141,7 @@ pub(crate) fn run_archive(
         }
     }
 
-    let mut writer = AtomicOutput::new(&output)?;
+    let mut writer = AtomicFileWriter::new(&output)?;
     archive::create(&pubkey_pem, &entries, &mut writer)?;
     writer.commit()?;
 

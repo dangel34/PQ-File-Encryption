@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::commands::age::resolve_recipients;
 use crate::commands::keys::collect_all_files;
-use crate::io_util::AtomicOutput;
+use crate::io_util::AtomicFileWriter;
 use crate::json_util::{json_object, kv_raw, kv_str};
 use crate::prompts::{maybe_prompt_passphrase, prompt_passphrase};
 
@@ -223,7 +223,7 @@ fn migrate_one(
 
     // Dropping `out` without commit() deletes the temporary file, so every
     // early return below leaves the original as it was.
-    let mut out = AtomicOutput::new(path)?;
+    let mut out = AtomicFileWriter::new(path)?;
     let (len, digest) = match reencrypt(reader, old, pems, &mut out)? {
         Outcome::Migrated {
             plaintext_len,

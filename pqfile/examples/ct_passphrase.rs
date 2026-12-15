@@ -17,6 +17,7 @@
 //! Requires a **quiet machine** (no background load). Let it run until you have
 //! more than 100 000 samples. A |t| < 4.5 at that point means no detectable
 //! timing side-channel.
+#![allow(deprecated)] // covers the deprecated passphrase wrappers until 5.0
 
 use std::hint::black_box;
 use std::time::Instant;

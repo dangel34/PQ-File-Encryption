@@ -5,24 +5,24 @@
 class Pqfile < Formula
   desc "Post-quantum file encryption (ML-KEM, X-Wing, ML-DSA, SLH-DSA) with age interop"
   homepage "https://github.com/dangel34/PQ-File-Encryption"
-  version "4.4.0"
+  version "4.5.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/dangel34/PQ-File-Encryption/releases/download/v4.4.0/pqfile-aarch64-apple-darwin"
-      sha256 "86014e7496c20380c02ecf25446c6fb57f847cc876d5e1f1cde00bf384781ed0"
+      url "https://github.com/dangel34/PQ-File-Encryption/releases/download/v4.5.0/pqfile-aarch64-apple-darwin"
+      sha256 "91edfe2eeedaaad98a97ddbda495080b5da0fe44c84af7bf0ad8f75e6ae36648"
     end
     on_intel do
-      url "https://github.com/dangel34/PQ-File-Encryption/releases/download/v4.4.0/pqfile-x86_64-apple-darwin"
-      sha256 "55394827f8220528892dc57b1c5f86b06d0fbe8184d33a62ec2a2702097a4c5e"
+      url "https://github.com/dangel34/PQ-File-Encryption/releases/download/v4.5.0/pqfile-x86_64-apple-darwin"
+      sha256 "f3642c3a8e68082fdb9a87bba6a0de741374f11fb712ee5453dcec17670a16e1"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/dangel34/PQ-File-Encryption/releases/download/v4.4.0/pqfile-x86_64-unknown-linux-gnu"
-      sha256 "ee9d81bae95455c3ace1e70b5daca5c38d459eb22363ae55d334e333a1b43d2a"
+      url "https://github.com/dangel34/PQ-File-Encryption/releases/download/v4.5.0/pqfile-x86_64-unknown-linux-gnu"
+      sha256 "1ac07d23da561f0202b63859630cee047fb3d47337b0acd20ce0ef948c1fe6e7"
     end
   end
 

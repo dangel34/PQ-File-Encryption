@@ -58,10 +58,10 @@ would for any other blocking native call.
 
 ```sh
 cargo build --release
-cargo run --release --bin uniffi-bindgen -- generate \
+cargo run --release --features bindgen --bin uniffi-bindgen -- generate \
     --library target/release/pqfile_mobile.dll \
     --language kotlin --out-dir bindings/kotlin
-cargo run --release --bin uniffi-bindgen -- generate \
+cargo run --release --features bindgen --bin uniffi-bindgen -- generate \
     --library target/release/pqfile_mobile.dll \
     --language swift --out-dir bindings/swift
 ```
@@ -94,6 +94,20 @@ matching the Python and Node.js bindings. Multi-recipient encryption,
 signing/`signcrypt`, Shamir sharing, and certificates are not yet exposed
 here - see `docs/ROADMAP.md`, "Python, Node.js, and mobile bindings", for
 status.
+
+## Secrets in memory
+
+Passphrases, private-key PEMs and plaintext arguments are moved into
+zeroizing buffers on entry. Values *returned* to Kotlin or Swift (private-key
+PEMs, age identities, decrypted bytes) pass through uniffi buffers that are
+freed outside this crate's code, so the library installs a global allocator
+that wipes every heap block before freeing it (`src/wipe_alloc.rs`, the
+default `wipe-on-free` feature). Turn that feature off only if you link this
+crate as a Rust library next to another global allocator.
+
+What it can't reach is the copy your app receives: a Kotlin or Swift `String`
+can't be wiped, while a `ByteArray` or `Data` can be overwritten
+(`bytes.fill(0)`, `data.resetBytes(in:)`) once you're done with it.
 
 ## Compatibility
 

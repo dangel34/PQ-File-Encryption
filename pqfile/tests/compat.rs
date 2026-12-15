@@ -8,6 +8,7 @@
 //! To regenerate the golden files after a deliberate wire-format change:
 //!   cargo run --example gen_compat_vectors -p pqfile
 //! Commit the updated files alongside any format code changes.
+#![allow(deprecated)] // covers the deprecated passphrase wrappers until 5.0
 
 use std::path::Path;
 

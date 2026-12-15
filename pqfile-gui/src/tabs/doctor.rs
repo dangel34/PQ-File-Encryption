@@ -23,6 +23,15 @@ pub(crate) enum DoctorRow {
     Check(CheckKind, String, String),
 }
 
+/// Inspect (Health Check) tab state.
+#[derive(Default)]
+pub(crate) struct DoctorState {
+    pub(crate) file: crate::types::FileInput,
+    pub(crate) passphrase: zeroize::Zeroizing<String>,
+    pub(crate) result: Vec<DoctorRow>,
+    pub(crate) status: crate::types::OpStatus,
+}
+
 impl PqfileApp {
     pub(crate) fn show_inspect(&mut self, ui: &mut egui::Ui, dark: bool) {
         if tab_heading_help(ui, "Health Check  (File or Key)", dark) {
@@ -42,7 +51,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Private key (.pem) or encrypted file (.pqf)",
-                &mut self.doctor_file,
+                &mut self.doctor.file,
                 "PEM or PQF",
                 &["pem", "pqf"],
                 dark,
@@ -55,7 +64,8 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let is_encrypted_key = self
-                .doctor_file
+                .doctor
+                .file
                 .as_str()
                 .map(|s| {
                     s.starts_with("-----BEGIN")
@@ -72,7 +82,7 @@ impl PqfileApp {
                 );
                 card(ui, c_card(dark), c_surface1(dark), |ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut *self.doctor_passphrase)
+                        egui::TextEdit::singleline(&mut *self.doctor.passphrase)
                             .hint_text(
                                 "Enter passphrase to detect Argon2id p=1 (pqfile <4.0) keys…",
                             )
@@ -81,12 +91,12 @@ impl PqfileApp {
                     );
                 });
                 ui.add_space(14.0);
-            } else if self.doctor_file.loaded() {
-                self.doctor_passphrase.zeroize();
+            } else if self.doctor.file.loaded() {
+                self.doctor.passphrase.zeroize();
             }
         }
 
-        let ready = self.doctor_file.loaded();
+        let ready = self.doctor.file.loaded();
         if ui
             .add_enabled(
                 ready,
@@ -101,31 +111,27 @@ impl PqfileApp {
             )
             .clicked()
         {
-            if let Some(data) = self.doctor_file.data.clone() {
-                let path = self.doctor_file.path.clone();
-                let pp = if self.doctor_passphrase.is_empty() {
-                    None
-                } else {
-                    Some(zeroize::Zeroizing::new((*self.doctor_passphrase).clone()))
-                };
+            if let Some(data) = self.doctor.file.data.clone() {
+                let path = self.doctor.file.path.clone();
+                let pp = crate::widgets::take_passphrase(&mut self.doctor.passphrase);
                 match run_inspect(&data, path.as_deref(), pp.as_deref().map(String::as_str)) {
                     Ok(rows) => {
-                        self.doctor_result = rows;
-                        self.doctor_status = OpStatus::None;
+                        self.doctor.result = rows;
+                        self.doctor.status = OpStatus::None;
                     }
                     Err(msg) => {
-                        self.doctor_result.clear();
-                        self.doctor_status = OpStatus::Err(msg);
+                        self.doctor.result.clear();
+                        self.doctor.status = OpStatus::Err(msg);
                     }
                 }
             }
         }
 
-        if !self.doctor_result.is_empty() {
+        if !self.doctor.result.is_empty() {
             ui.add_space(10.0);
             section_label(ui, "HEALTH REPORT", dark);
             card(ui, c_card(dark), c_surface1(dark), |ui| {
-                for row in &self.doctor_result {
+                for row in &self.doctor.result {
                     match row {
                         DoctorRow::Section(title) => {
                             ui.add_space(4.0);
@@ -163,7 +169,7 @@ impl PqfileApp {
             });
         }
 
-        show_status(ui, &self.doctor_status, dark);
+        show_status(ui, &self.doctor.status, dark);
     }
 }
 
@@ -179,7 +185,8 @@ fn run_inspect(
     } else if data.starts_with(b"PQFL") {
         let mut cursor = Cursor::new(data);
         let info = inspect::inspect_stream(&mut cursor).map_err(|e| e.to_string())?;
-        Ok(doctor_pqf(&info))
+        // inspect_stream read at least the 5-byte magic + version preamble.
+        Ok(doctor_pqf(&info, data[4]))
     } else {
         Err(
             "No .pqf header found (missing the PQFL magic bytes) and this isn't a PEM key \
@@ -423,245 +430,93 @@ fn check_revocation(
     true
 }
 
-fn doctor_pqf(info: &inspect::PqfHeaderInfo) -> Vec<DoctorRow> {
-    use pqfile::format;
+/// Renders the core's shared header description
+/// (`pqfile::inspect::describe_with_raw_version`, the same fields
+/// `pqfile inspect` prints) as report rows: one section per field group,
+/// checks badged by severity, notes appended to the value.
+fn doctor_pqf(info: &inspect::PqfHeaderInfo, raw_version: u8) -> Vec<DoctorRow> {
+    use inspect::{FieldGroup, FieldSeverity};
 
-    let mut rows = vec![DoctorRow::Section("File Information".to_owned())];
-
-    match info {
-        inspect::PqfHeaderInfo::Single {
-            version,
-            kem_variant,
-            nonce,
-            original_size,
-            chunk_size,
-            compression_algo,
-        } => {
-            let ver_label = match format::version_layout(*version) {
-                v if v == format::VERSION => "v2 (single-recipient)",
-                v if v == format::VERSION_V3 => "v3 (streaming)",
-                v if v == format::VERSION_V5 => "v5 (configurable chunk)",
-                v if v == format::VERSION_V6 => "v6 (compressed)",
-                _ => "unknown version",
+    let mut rows = Vec::new();
+    let mut current = None;
+    for f in inspect::describe_with_raw_version(info, raw_version) {
+        if current != Some(f.group) {
+            let title = match f.group {
+                FieldGroup::Summary => "File Information",
+                FieldGroup::Check => "Health Checks",
+                FieldGroup::Raw => "Raw Details",
+                _ => "Other",
             };
-            rows.push(DoctorRow::Kv("Format".to_owned(), ver_label.to_owned()));
-            rows.push(DoctorRow::Kv(
-                "Auth. header".to_owned(),
-                if format::is_header_authenticated(*version) {
-                    "yes".to_owned()
-                } else {
-                    "no".to_owned()
-                },
-            ));
-            rows.push(DoctorRow::Kv(
-                "KEM".to_owned(),
-                variant_name(*kem_variant).to_owned(),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Original size".to_owned(),
-                format!("{original_size} bytes"),
-            ));
-            let layout = format::version_layout(*version);
-            if layout == format::VERSION_V5 || layout == format::VERSION_V6 {
-                rows.push(DoctorRow::Kv(
-                    "Chunk size".to_owned(),
-                    format!("{chunk_size} bytes"),
-                ));
-            }
-            if layout == format::VERSION_V6 {
-                let algo = if *compression_algo == format::COMPRESSION_ZSTD {
-                    "zstd"
-                } else {
-                    "unknown"
-                };
-                rows.push(DoctorRow::Kv("Compression".to_owned(), algo.to_owned()));
-            }
-            rows.push(DoctorRow::Section("Health Checks".to_owned()));
-            rows.push(chk(CheckKind::Pass, "Header validity", "OK"));
-            rows.push(chk(CheckKind::Info, "Recipients", "single"));
-            if let Some(entry) = pqfile::distrust::check_kem_variant(*kem_variant) {
-                rows.push(chk(
-                    CheckKind::Warn,
-                    "Algorithm",
-                    &format!("distrusted since {}: {}", entry.since, entry.reason),
-                ));
-            }
-            rows.push(DoctorRow::Section("Raw Details".to_owned()));
-            rows.push(DoctorRow::Kv(
-                "Version (hex)".to_owned(),
-                format!("{:#04x}", version),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Nonce".to_owned(),
-                nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            ));
+            rows.push(DoctorRow::Section(title.to_owned()));
+            current = Some(f.group);
         }
-        inspect::PqfHeaderInfo::Multi {
-            recipients,
-            nonce,
-            original_size,
-        } => {
-            rows.push(DoctorRow::Kv(
-                "Format".to_owned(),
-                "v4 (multi-recipient)".to_owned(),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Recipients".to_owned(),
-                recipients.len().to_string(),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Original size".to_owned(),
-                format!("{original_size} bytes"),
-            ));
-            rows.push(DoctorRow::Section("Health Checks".to_owned()));
-            rows.push(chk(CheckKind::Pass, "Header validity", "OK"));
-            rows.push(chk(
-                CheckKind::Warn,
-                "Recipient anonymity",
-                "none - re-encrypt with anonymous format for privacy",
-            ));
-            rows.push(DoctorRow::Section("Raw Details".to_owned()));
-            rows.push(DoctorRow::Kv("Version (hex)".to_owned(), "0x04".to_owned()));
-            for (i, r) in recipients.iter().enumerate() {
-                rows.push(DoctorRow::Kv(
-                    format!("Slot {i} KEM"),
-                    variant_name(r.kem_variant).to_owned(),
-                ));
-            }
-            rows.push(DoctorRow::Kv(
-                "Nonce".to_owned(),
-                nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            ));
-        }
-        inspect::PqfHeaderInfo::AnonMulti {
-            recipients,
-            nonce,
-            original_size,
-        } => {
-            rows.push(DoctorRow::Kv(
-                "Format".to_owned(),
-                "v7 (anonymous multi-recipient, legacy)".to_owned(),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Slots".to_owned(),
-                recipients.len().to_string(),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Original size".to_owned(),
-                format!("{original_size} bytes"),
-            ));
-            rows.push(DoctorRow::Section("Health Checks".to_owned()));
-            rows.push(chk(CheckKind::Pass, "Header validity", "OK"));
-            rows.push(chk(CheckKind::Pass, "Recipient anonymity", "v7 anonymous"));
-            rows.push(DoctorRow::Section("Raw Details".to_owned()));
-            rows.push(DoctorRow::Kv("Version (hex)".to_owned(), "0x07".to_owned()));
-            rows.push(DoctorRow::Kv(
-                "Nonce".to_owned(),
-                nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            ));
-        }
-        inspect::PqfHeaderInfo::AnonMultiV8 {
-            version,
-            slot_count,
-            nonce,
-            original_size,
-        } => {
-            let (ver_label, anon_detail) = if format::version_layout(*version) == format::VERSION_V9
-            {
-                (
-                    "v9 (padded anonymous multi-recipient)",
-                    "full (variant-blind + count-padded)",
-                )
-            } else {
-                ("v8 (anonymous multi-recipient)", "strong (variant-blind)")
-            };
-            rows.push(DoctorRow::Kv("Format".to_owned(), ver_label.to_owned()));
-            rows.push(DoctorRow::Kv("Slots".to_owned(), slot_count.to_string()));
-            rows.push(DoctorRow::Kv(
-                "Original size".to_owned(),
-                format!("{original_size} bytes"),
-            ));
-            rows.push(DoctorRow::Section("Health Checks".to_owned()));
-            rows.push(chk(CheckKind::Pass, "Header validity", "OK"));
-            rows.push(chk(CheckKind::Pass, "Recipient anonymity", anon_detail));
-            rows.push(DoctorRow::Section("Raw Details".to_owned()));
-            rows.push(DoctorRow::Kv(
-                "Version (hex)".to_owned(),
-                format!("{:#04x}", version),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Nonce".to_owned(),
-                nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            ));
-        }
-        inspect::PqfHeaderInfo::Passphrase {
-            version,
-            m_kib,
-            t_cost,
-            p_cost,
-            flags,
-            nonce,
-            original_size,
-        } => {
-            rows.push(DoctorRow::Kv(
-                "Format".to_owned(),
-                "v10 (passphrase-only)".to_owned(),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Auth. header".to_owned(),
-                if format::is_header_authenticated(*version) {
-                    "yes".to_owned()
-                } else {
-                    "no".to_owned()
-                },
-            ));
-            rows.push(DoctorRow::Kv(
-                "Argon2id".to_owned(),
-                format!("m={m_kib} KiB, t={t_cost}, p={p_cost}"),
-            ));
-            let keyfile_required = flags & 0x01 != 0;
-            rows.push(DoctorRow::Kv(
-                "Keyfile required".to_owned(),
-                if keyfile_required {
-                    "yes".to_owned()
-                } else {
-                    "no".to_owned()
-                },
-            ));
-            rows.push(DoctorRow::Kv(
-                "Original size".to_owned(),
-                format!("{original_size} bytes"),
-            ));
-            rows.push(DoctorRow::Section("Health Checks".to_owned()));
-            rows.push(chk(CheckKind::Pass, "Header validity", "OK"));
-            rows.push(chk(
-                CheckKind::Info,
-                "Recipients",
-                "passphrase (no key pair)",
-            ));
-            rows.push(DoctorRow::Section("Raw Details".to_owned()));
-            rows.push(DoctorRow::Kv(
-                "Version (hex)".to_owned(),
-                format!("{:#04x}", version),
-            ));
-            rows.push(DoctorRow::Kv(
-                "Nonce".to_owned(),
-                nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            ));
-        }
-        _ => {
-            rows.push(DoctorRow::Section("Health Checks".to_owned()));
-            rows.push(chk(
-                CheckKind::Fail,
-                "Header validity",
-                "unsupported format version",
-            ));
-        }
+        let value = match &f.note {
+            Some(note) => format!("{} - {note}", f.value),
+            None => f.value,
+        };
+        let kind = match f.severity {
+            FieldSeverity::Good => Some(CheckKind::Pass),
+            FieldSeverity::Warning => Some(CheckKind::Warn),
+            _ if f.group == FieldGroup::Check => Some(CheckKind::Info),
+            _ => None,
+        };
+        rows.push(match kind {
+            Some(kind) => DoctorRow::Check(kind, f.label, value),
+            None => DoctorRow::Kv(f.label, value),
+        });
     }
-
     rows
 }
 
-fn variant_name(v: u16) -> &'static str {
-    crate::types::kem_display_name(v)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pqf_report_uses_shared_description() {
+        let (pk, _) = keygen::keygen_bytes(768, None).unwrap();
+        let mut ct = Vec::new();
+        pqfile::encrypt::encrypt_stream(&pk, 3, 4096, &mut &b"abc"[..], &mut ct).unwrap();
+        let rows = run_inspect(&ct, None, None).unwrap();
+
+        let sections: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                DoctorRow::Section(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            ["File Information", "Health Checks", "Raw Details"]
+        );
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, DoctorRow::Kv(k, v) if k == "KEM" && v == "ML-KEM-768")));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DoctorRow::Check(CheckKind::Pass, k, v) if k == "Header validity" && v == "OK"
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DoctorRow::Kv(k, v) if k == "Version (hex)" && *v == format!("{:#04x}", ct[4])
+        )));
+    }
+
+    #[test]
+    fn multi_recipient_anonymity_is_a_warning() {
+        let (pk1, _) = keygen::keygen_bytes(768, None).unwrap();
+        let (pk2, _) = keygen::keygen_bytes(512, None).unwrap();
+        let mut ct = Vec::new();
+        pqfile::encrypt::encrypt_stream_multi(&[&pk1, &pk2], 3, &mut &b"abc"[..], &mut ct).unwrap();
+        let rows = run_inspect(&ct, None, None).unwrap();
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DoctorRow::Check(CheckKind::Warn, k, v)
+                if k == "Recipient anonymity" && v.starts_with("none - ")
+        )));
+        assert!(rows.iter().any(
+            |r| matches!(r, DoctorRow::Kv(k, v) if k == "Slot 1 KEM" && v.starts_with("ML-KEM-512"))
+        ));
+    }
 }

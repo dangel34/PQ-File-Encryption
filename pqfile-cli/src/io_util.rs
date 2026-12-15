@@ -2,9 +2,10 @@
 //! handling, atomic private-file writes, output-path resolution, and the
 //! `--json` "ok" status line.
 
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+pub(crate) use pqfile::atomic_output::AtomicFileWriter;
 use pqfile::error::PqfileError;
 use pqfile::inspect::{inspect_stream, PqfHeaderInfo};
 
@@ -154,6 +155,37 @@ pub(crate) fn peek_original_size(input: &str) -> u64 {
     }
 }
 
+/// A loaded v10 second factor (`--keyfile` or `--fido2`), owning its secret
+/// bytes (zeroized on drop) so call sites can lend them out as a
+/// [`pqfile::SecondFactor`].
+pub(crate) enum LoadedFactor {
+    None,
+    Keyfile(zeroize::Zeroizing<Vec<u8>>),
+    Fido2(zeroize::Zeroizing<[u8; 32]>),
+}
+
+impl LoadedFactor {
+    /// Loads whichever of `--keyfile` / `--fido2` was given (clap makes them
+    /// mutually exclusive), or `None`.
+    pub(crate) fn load(keyfile: Option<&Path>, fido2: Option<&Path>) -> Result<Self, PqfileError> {
+        if let Some(kf) = keyfile {
+            Ok(Self::Keyfile(read_keyfile(kf)?))
+        } else if let Some(enrollment) = fido2 {
+            Ok(Self::Fido2(derive_fido2_secret(enrollment)?))
+        } else {
+            Ok(Self::None)
+        }
+    }
+
+    pub(crate) fn as_factor(&self) -> pqfile::SecondFactor<'_> {
+        match self {
+            Self::None => pqfile::SecondFactor::None,
+            Self::Keyfile(k) => pqfile::SecondFactor::Keyfile(k),
+            Self::Fido2(s) => pqfile::SecondFactor::Fido2(s),
+        }
+    }
+}
+
 /// Reads a --keyfile for v10 second-factor mode. The bytes act as key material,
 /// so they are zeroized on drop and an empty file is rejected up front.
 pub(crate) fn read_keyfile(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, PqfileError> {
@@ -170,14 +202,6 @@ pub(crate) fn read_keyfile(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, P
     Ok(bytes)
 }
 
-/// Writes private key material (or any other secret) to `path` atomically
-/// with owner-only permissions. Delegates to the library's
-/// [`pqfile::fsutil::write_private_file`], which creates the temporary file
-/// already restricted (mode 0600 at creation on Unix, inside an owner-only
-/// staging directory on Windows). Restricting a file after creating it is
-/// not enough: a handle another local user opened in between keeps working
-/// after the permissions change. Private key material the CLI writes itself
-/// should always go through this helper rather than `std::fs::write`.
 /// Reads a private-key (or Shamir share) PEM file into memory that is wiped
 /// on drop. `std::fs::read_to_string` returns a plain `String`, which leaves
 /// the key's text in freed heap memory. The buffer is sized from the file's
@@ -200,6 +224,14 @@ pub(crate) fn read_secret_pem(path: impl AsRef<Path>) -> io::Result<zeroize::Zer
     }
 }
 
+/// Writes private key material (or any other secret) to `path` atomically
+/// with owner-only permissions. Delegates to the library's
+/// [`pqfile::fsutil::write_private_file`], which creates the temporary file
+/// already restricted (mode 0600 at creation on Unix, inside an owner-only
+/// staging directory on Windows). Restricting a file after creating it is
+/// not enough: a handle another local user opened in between keeps working
+/// after the permissions change. Private key material the CLI writes itself
+/// should always go through this helper rather than `std::fs::write`.
 pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     pqfile::fsutil::write_private_file(path, contents)
 }
@@ -229,87 +261,12 @@ pub(crate) fn terminal_safe(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Buffered writer that writes to a temp file in the same directory as `target`
-/// and atomically renames it to `target` when `commit()` is called.
-/// If dropped without committing, the temp file is deleted.
-pub(crate) struct AtomicOutput {
-    writer: BufWriter<std::fs::File>,
-    tmp: PathBuf,
-    target: PathBuf,
-    committed: bool,
-}
-
-impl AtomicOutput {
-    pub(crate) fn new(target: &Path) -> io::Result<Self> {
-        let pid = std::process::id();
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        let mut tmp_name = target.file_name().unwrap_or_default().to_owned();
-        tmp_name.push(format!(".{pid}-{ts}.tmp"));
-        let tmp = target.with_file_name(tmp_name);
-        // create_new (O_EXCL) rather than create(): refuse to follow a pre-existing
-        // file or symlink at the temp path instead of silently truncating it.
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        Ok(Self {
-            writer: BufWriter::new(f),
-            tmp,
-            target: target.to_path_buf(),
-            committed: false,
-        })
-    }
-
-    /// The temporary file's path, for reading it back (after a flush)
-    /// before `commit()`.
-    #[cfg_attr(not(feature = "age-migrate"), allow(dead_code))]
-    pub(crate) fn tmp_path(&self) -> &Path {
-        &self.tmp
-    }
-
-    pub(crate) fn commit(&mut self) -> io::Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_all()?;
-        std::fs::rename(&self.tmp, &self.target)?;
-        // On Unix, fsync the parent directory so the rename (directory-entry update)
-        // is durable. Without this a crash between rename and the next directory flush
-        // can leave the target path absent on some filesystems. Windows manages
-        // directory durability internally and does not support opening directories
-        // as regular file descriptors for fsync, so skip it there.
-        #[cfg(unix)]
-        if let Some(parent) = self.target.parent() {
-            let dir = std::fs::File::open(parent)?;
-            dir.sync_all()?;
-        }
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl io::Write for AtomicOutput {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.writer.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-}
-
-impl Drop for AtomicOutput {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.tmp);
-        }
-    }
-}
-
-/// Output target that is either stdout (no commit needed) or an `AtomicOutput` file.
+/// Output target that is either stdout (no commit needed) or a file written
+/// through the library's [`AtomicFileWriter`] (random temp name, `O_EXCL`,
+/// fsync, rename, parent-directory fsync on Unix).
 pub(crate) enum CliOutput {
     Stdout(io::Stdout),
-    File(AtomicOutput),
+    File(AtomicFileWriter),
 }
 
 impl CliOutput {
@@ -317,13 +274,13 @@ impl CliOutput {
         if to_stdout {
             Ok(CliOutput::Stdout(io::stdout()))
         } else {
-            Ok(CliOutput::File(AtomicOutput::new(path)?))
+            Ok(CliOutput::File(AtomicFileWriter::new(path)?))
         }
     }
 
-    pub(crate) fn commit(&mut self) -> io::Result<()> {
+    pub(crate) fn commit(self) -> io::Result<()> {
         match self {
-            CliOutput::Stdout(_) => Ok(()),
+            CliOutput::Stdout(mut s) => s.flush(),
             CliOutput::File(ao) => ao.commit(),
         }
     }

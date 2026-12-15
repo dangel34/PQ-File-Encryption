@@ -4,6 +4,7 @@
 //! bit itself — must fail authentication. Legacy files (bit clear) keep
 //! decrypting via the v2 commitment; the cross-version fixtures in
 //! `tests/compat.rs` cover that half.
+#![allow(deprecated)] // covers the deprecated passphrase wrappers until 5.0
 
 use pqfile::decrypt::{decrypt_stream, decrypt_stream_passphrase};
 use pqfile::encrypt::{encrypt_stream, encrypt_stream_passphrase};

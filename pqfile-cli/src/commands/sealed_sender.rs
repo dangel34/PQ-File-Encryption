@@ -10,7 +10,7 @@ use pqfile::{format, keygen, sealed_sender};
 use crate::commands::cert::resolve_single_recipient;
 use crate::io_util::{
     emit_decrypt_verified_status, open_reader, resolve_decrypt_out_path,
-    resolve_pqf_sibling_out_path, AtomicOutput, CliOutput,
+    resolve_pqf_sibling_out_path, AtomicFileWriter, CliOutput,
 };
 use crate::json_util::{json_object, kv_str};
 use crate::prompts::{maybe_prompt_passphrase, prompt_new_passphrase};
@@ -84,7 +84,7 @@ pub(crate) fn run_seal(
     let out_path = resolve_pqf_sibling_out_path(&input, output, force)?;
 
     let mut file = std::io::BufReader::new(std::fs::File::open(&input)?);
-    let mut writer = AtomicOutput::new(&out_path)?;
+    let mut writer = AtomicFileWriter::new(&out_path)?;
     sealed_sender::seal(
         &sk_pem,
         pp_str,

@@ -93,22 +93,23 @@ jobs:
           - feature: age-migrate
             packages: pqfile pqfile-cli
             needs_linux_deps: false
+          # webauthn-prf: experimental passkey (WebAuthn PRF) second factor in
+          # the GUI, off by default because browser PRF support is too
+          # inconsistent to ship. Native clippy + tests here; ci.yml's
+          # wasm-test job covers the wasm32 build.
+          - feature: webauthn-prf
+            packages: pqfile-gui
+            needs_linux_deps: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
-
-      - if: matrix.needs_linux_deps
-        uses: $/.github/actions/install-linux-deps
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: feature-${{ matrix.feature }}
+          linux-gui-deps: ${{ matrix.needs_linux_deps }}
+          cache-key: feature-${{ matrix.feature }}
           cache-target: "true"
 
       # Loops over this feature's package list rather than a single combined

@@ -11,6 +11,37 @@ use crate::widgets::{
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use pqfile::shamir;
 
+/// Shamir tab state (Split and Reconstruct sub-tabs).
+pub(crate) struct ShamirState {
+    pub(crate) sub_tab: ShamirSubTab,
+    pub(crate) split_privkey: crate::types::FileInput,
+    pub(crate) split_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) split_passphrase_visible: bool,
+    pub(crate) split_threshold: u8,
+    pub(crate) split_shares: u8,
+    pub(crate) split_status: crate::types::OpStatus,
+    pub(crate) shares: Vec<crate::types::MultiFileEntry>,
+    pub(crate) shares_pending: crate::types::BatchPending,
+    pub(crate) reconstruct_status: crate::types::OpStatus,
+}
+
+impl Default for ShamirState {
+    fn default() -> Self {
+        Self {
+            sub_tab: ShamirSubTab::default(),
+            split_privkey: Default::default(),
+            split_passphrase: Default::default(),
+            split_passphrase_visible: false,
+            split_threshold: 2,
+            split_shares: 3,
+            split_status: crate::types::OpStatus::None,
+            shares: Vec::new(),
+            shares_pending: Default::default(),
+            reconstruct_status: crate::types::OpStatus::None,
+        }
+    }
+}
+
 impl PqfileApp {
     pub(crate) fn show_shamir(&mut self, ui: &mut egui::Ui, dark: bool) {
         if tab_heading_help(ui, "Split Key  (Shamir, M-of-N)", dark) {
@@ -28,7 +59,7 @@ impl PqfileApp {
 
         seg_tabs(
             ui,
-            &mut self.shamir_sub_tab,
+            &mut self.shamir.sub_tab,
             &[
                 ("Split Key", ShamirSubTab::Split),
                 ("Reconstruct Key", ShamirSubTab::Reconstruct),
@@ -36,7 +67,7 @@ impl PqfileApp {
             dark,
         );
 
-        match self.shamir_sub_tab {
+        match self.shamir.sub_tab {
             ShamirSubTab::Split => self.show_shamir_split_section(ui, dark),
             ShamirSubTab::Reconstruct => self.show_shamir_reconstruct_section(ui, dark),
         }
@@ -51,7 +82,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Private key to split",
-                &mut self.shamir_split_privkey,
+                &mut self.shamir.split_privkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -60,8 +91,8 @@ impl PqfileApp {
             pp_submitted = passphrase_row(
                 ui,
                 "Key passphrase:",
-                &mut self.shamir_split_passphrase,
-                &mut self.shamir_split_passphrase_visible,
+                &mut self.shamir.split_passphrase,
+                &mut self.shamir.split_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -73,13 +104,13 @@ impl PqfileApp {
                         .size(13.0)
                         .color(c_subtext(dark)),
                 );
-                let mut t = self.shamir_split_threshold as i32;
+                let mut t = self.shamir.split_threshold as i32;
                 ui.add(
                     egui::DragValue::new(&mut t)
-                        .range(2..=self.shamir_split_shares as i32)
+                        .range(2..=self.shamir.split_shares as i32)
                         .speed(1.0),
                 );
-                self.shamir_split_threshold = t.max(2) as u8;
+                self.shamir.split_threshold = t.max(2) as u8;
 
                 ui.add_space(16.0);
 
@@ -88,19 +119,19 @@ impl PqfileApp {
                         .size(13.0)
                         .color(c_subtext(dark)),
                 );
-                let mut n = self.shamir_split_shares as i32;
+                let mut n = self.shamir.split_shares as i32;
                 ui.add(
                     egui::DragValue::new(&mut n)
-                        .range(self.shamir_split_threshold as i32..=255)
+                        .range(self.shamir.split_threshold as i32..=255)
                         .speed(1.0),
                 );
-                self.shamir_split_shares = n.max(self.shamir_split_threshold as i32) as u8;
+                self.shamir.split_shares = n.max(self.shamir.split_threshold as i32) as u8;
             });
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
                     "Any {} of {} shares can reconstruct the key.",
-                    self.shamir_split_threshold, self.shamir_split_shares
+                    self.shamir.split_threshold, self.shamir.split_shares
                 ))
                 .size(12.0)
                 .color(c_subtext(dark)),
@@ -108,7 +139,7 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.shamir_split_privkey.loaded();
+        let ready = self.shamir.split_privkey.loaded();
         crate::widgets::action_button(
             ui,
             "🔀  Split Key",
@@ -121,13 +152,14 @@ impl PqfileApp {
             },
         );
 
-        show_status(ui, &self.shamir_split_status, dark);
+        show_status(ui, &self.shamir.split_status, dark);
 
         // "Show QR" buttons for each saved share (native only).
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(&self.shamir_split_status, crate::types::OpStatus::Ok(_)) {
+        if matches!(&self.shamir.split_status, crate::types::OpStatus::Ok(_)) {
             let out_dir = if self.settings.output_dir.is_empty() {
-                self.shamir_split_privkey
+                self.shamir
+                    .split_privkey
                     .path
                     .as_ref()
                     .and_then(|p| p.parent())
@@ -136,7 +168,7 @@ impl PqfileApp {
             } else {
                 std::path::PathBuf::from(&self.settings.output_dir)
             };
-            let n = self.shamir_split_shares;
+            let n = self.shamir.split_shares;
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for i in 1..=n {
@@ -166,28 +198,23 @@ impl PqfileApp {
 
     fn do_shamir_split(&mut self) {
         let priv_pem = match self
-            .shamir_split_privkey
+            .shamir
+            .split_privkey
             .as_str()
             .map(|s| zeroize::Zeroizing::new(s.to_owned()))
         {
             Some(s) => s,
             None => {
-                self.shamir_split_status = OpStatus::Err("Load a private key first.".to_owned());
+                self.shamir.split_status = OpStatus::Err("Load a private key first.".to_owned());
                 return;
             }
         };
-        let passphrase = if self.shamir_split_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.shamir_split_passphrase).clone(),
-            ))
-        };
+        let passphrase = crate::widgets::take_passphrase(&mut self.shamir.split_passphrase);
 
         match shamir::split_key(
             &priv_pem,
-            self.shamir_split_threshold,
-            self.shamir_split_shares,
+            self.shamir.split_threshold,
+            self.shamir.split_shares,
             passphrase.as_deref().map(String::as_str),
         ) {
             Ok(result) => {
@@ -199,7 +226,8 @@ impl PqfileApp {
                     let native_path = {
                         use std::path::PathBuf;
                         let base = self
-                            .shamir_split_privkey
+                            .shamir
+                            .split_privkey
                             .path
                             .as_ref()
                             .and_then(|p| p.parent())
@@ -226,16 +254,16 @@ impl PqfileApp {
                     }
                 }
                 if errors.is_empty() {
-                    self.shamir_split_status = OpStatus::Ok(format!(
+                    self.shamir.split_status = OpStatus::Ok(format!(
                         "Saved {saved} share(s). Public key fingerprint: {}",
                         result.pubkey_fingerprint
                     ));
                 } else {
-                    self.shamir_split_status = OpStatus::Err(errors.join("; "));
+                    self.shamir.split_status = OpStatus::Err(errors.join("; "));
                 }
             }
             Err(e) => {
-                self.shamir_split_status = OpStatus::Err(e.to_string());
+                self.shamir.split_status = OpStatus::Err(e.to_string());
             }
         }
     }
@@ -255,7 +283,7 @@ impl PqfileApp {
         );
         ui.add_space(6.0);
         card(ui, c_card(dark), c_surface1(dark), |ui| {
-            if self.shamir_shares.is_empty() {
+            if self.shamir.shares.is_empty() {
                 ui.label(
                     RichText::new(
                         "No share files loaded. Use Add Shares or drag .pem share files here.",
@@ -266,7 +294,7 @@ impl PqfileApp {
             } else {
                 let mut remove_idx: Option<usize> = None;
                 scrollable_list(ui, "shamir_shares", 154.0, c_card(dark), |ui| {
-                    for (i, entry) in self.shamir_shares.iter().enumerate() {
+                    for (i, entry) in self.shamir.shares.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&entry.name).size(12.5).color(c_text(dark)));
                             if let OpStatus::Err(ref e) = entry.status {
@@ -295,7 +323,7 @@ impl PqfileApp {
                     }
                 });
                 if let Some(i) = remove_idx {
-                    self.shamir_shares.remove(i);
+                    self.shamir.shares.remove(i);
                 }
             }
             ui.add_space(4.0);
@@ -309,9 +337,9 @@ impl PqfileApp {
                     )
                     .clicked()
                 {
-                    pick_files(std::sync::Arc::clone(&self.shamir_shares_pending));
+                    pick_files(std::sync::Arc::clone(&self.shamir.shares_pending));
                 }
-                if !self.shamir_shares.is_empty()
+                if !self.shamir.shares.is_empty()
                     && ui
                         .add(
                             egui::Button::new(
@@ -321,13 +349,13 @@ impl PqfileApp {
                         )
                         .clicked()
                 {
-                    self.shamir_shares.clear();
+                    self.shamir.shares.clear();
                 }
             });
         });
         ui.add_space(8.0);
 
-        let ready = self.shamir_shares.len() >= 2;
+        let ready = self.shamir.shares.len() >= 2;
         if ui
             .add_enabled(
                 ready,
@@ -345,18 +373,19 @@ impl PqfileApp {
             self.do_shamir_reconstruct();
         }
 
-        show_status(ui, &self.shamir_reconstruct_status, dark);
+        show_status(ui, &self.shamir.reconstruct_status, dark);
     }
 
     fn do_shamir_reconstruct(&mut self) {
-        if self.shamir_shares.is_empty() {
-            self.shamir_reconstruct_status =
+        if self.shamir.shares.is_empty() {
+            self.shamir.reconstruct_status =
                 OpStatus::Err("Add at least 2 share files.".to_owned());
             return;
         }
 
         let pem_strings: Vec<String> = self
-            .shamir_shares
+            .shamir
+            .shares
             .iter()
             .filter_map(|e| std::str::from_utf8(&e.data).ok().map(str::to_owned))
             .collect();
@@ -398,16 +427,16 @@ impl PqfileApp {
 
                 match (pub_status, priv_status) {
                     (OpStatus::Ok(_), OpStatus::Ok(msg)) => {
-                        self.shamir_reconstruct_status = OpStatus::Ok(msg);
+                        self.shamir.reconstruct_status = OpStatus::Ok(msg);
                     }
                     (OpStatus::Err(e), _) | (_, OpStatus::Err(e)) => {
-                        self.shamir_reconstruct_status = OpStatus::Err(e);
+                        self.shamir.reconstruct_status = OpStatus::Err(e);
                     }
                     _ => {}
                 }
             }
             Err(e) => {
-                self.shamir_reconstruct_status = OpStatus::Err(e.to_string());
+                self.shamir.reconstruct_status = OpStatus::Err(e.to_string());
             }
         }
     }

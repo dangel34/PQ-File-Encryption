@@ -11,6 +11,23 @@ use crate::widgets::{
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use pqfile::archive;
 
+/// Archive tab state (Create and Extract sub-tabs).
+#[derive(Default)]
+pub(crate) struct ArchiveState {
+    pub(crate) sub_tab: ArchiveSubTab,
+    pub(crate) pubkey: crate::types::FileInput,
+    pub(crate) files: Vec<crate::types::MultiFileEntry>,
+    pub(crate) batch_pending: crate::types::BatchPending,
+    pub(crate) status: crate::types::OpStatus,
+    pub(crate) extract_privkey: crate::types::FileInput,
+    pub(crate) extract_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) extract_passphrase_visible: bool,
+    pub(crate) extract_input: crate::types::FileInput,
+    pub(crate) extract_list_only: bool,
+    pub(crate) extract_status: crate::types::OpStatus,
+    pub(crate) extract_result: String,
+}
+
 impl PqfileApp {
     pub(crate) fn show_archive(&mut self, ui: &mut egui::Ui, dark: bool) {
         if tab_heading_help(ui, "Encrypted Archive  (PQFA)", dark) {
@@ -28,7 +45,7 @@ impl PqfileApp {
 
         seg_tabs(
             ui,
-            &mut self.archive_sub_tab,
+            &mut self.archive.sub_tab,
             &[
                 ("Create", ArchiveSubTab::Create),
                 ("Extract", ArchiveSubTab::Extract),
@@ -36,7 +53,7 @@ impl PqfileApp {
             dark,
         );
 
-        match self.archive_sub_tab {
+        match self.archive.sub_tab {
             ArchiveSubTab::Create => self.show_archive_create_section(ui, dark),
             ArchiveSubTab::Extract => self.show_archive_extract_section(ui, dark),
         }
@@ -50,7 +67,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Recipient public key",
-                &mut self.archive_pubkey,
+                &mut self.archive.pubkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -60,7 +77,7 @@ impl PqfileApp {
 
         section_label(ui, "FILES TO ARCHIVE", dark);
         card(ui, c_card(dark), c_surface1(dark), |ui| {
-            if self.archive_files.is_empty() {
+            if self.archive.files.is_empty() {
                 ui.label(
                     RichText::new("No files added. Use Add Files or drag and drop.")
                         .size(13.0)
@@ -68,7 +85,7 @@ impl PqfileApp {
                 );
             } else {
                 let mut remove_idx: Option<usize> = None;
-                for (i, entry) in self.archive_files.iter().enumerate() {
+                for (i, entry) in self.archive.files.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&entry.name).size(12.5).color(c_text(dark)));
                         ui.label(
@@ -96,7 +113,7 @@ impl PqfileApp {
                     });
                 }
                 if let Some(i) = remove_idx {
-                    self.archive_files.remove(i);
+                    self.archive.files.remove(i);
                 }
             }
             ui.add_space(4.0);
@@ -110,9 +127,9 @@ impl PqfileApp {
                     )
                     .clicked()
                 {
-                    pick_files(std::sync::Arc::clone(&self.archive_batch_pending));
+                    pick_files(std::sync::Arc::clone(&self.archive.batch_pending));
                 }
-                if !self.archive_files.is_empty()
+                if !self.archive.files.is_empty()
                     && ui
                         .add(
                             egui::Button::new(
@@ -122,13 +139,13 @@ impl PqfileApp {
                         )
                         .clicked()
                 {
-                    self.archive_files.clear();
+                    self.archive.files.clear();
                 }
             });
         });
         ui.add_space(8.0);
 
-        let ready = self.archive_pubkey.loaded() && !self.archive_files.is_empty();
+        let ready = self.archive.pubkey.loaded() && !self.archive.files.is_empty();
         if ui
             .add_enabled(
                 ready,
@@ -146,25 +163,29 @@ impl PqfileApp {
             self.do_archive_create();
         }
 
-        show_status(ui, &self.archive_status, dark);
+        show_status(ui, &self.archive.status, dark);
     }
 
     fn do_archive_create(&mut self) {
-        let pub_pem = match self.archive_pubkey.as_str().map(str::to_owned) {
-            Some(s) => s,
-            None => {
-                self.archive_status =
-                    OpStatus::Err("Load a recipient public key first.".to_owned());
+        let pub_pem = match self
+            .archive
+            .pubkey
+            .recipient_pem("Load a recipient public key first.")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.archive.status = OpStatus::Err(e);
                 return;
             }
         };
-        if self.archive_files.is_empty() {
-            self.archive_status = OpStatus::Err("Add at least one file to archive.".to_owned());
+        if self.archive.files.is_empty() {
+            self.archive.status = OpStatus::Err("Add at least one file to archive.".to_owned());
             return;
         }
 
         let entries: Vec<(String, Vec<u8>)> = self
-            .archive_files
+            .archive
+            .files
             .iter()
             .map(|e| (e.name.clone(), e.data.clone()))
             .collect();
@@ -185,7 +206,7 @@ impl PqfileApp {
                 };
                 #[cfg(target_arch = "wasm32")]
                 let native_path: Option<std::path::PathBuf> = None;
-                self.archive_status = save_result(
+                self.archive.status = save_result(
                     &out_name,
                     &output,
                     native_path,
@@ -193,7 +214,7 @@ impl PqfileApp {
                 );
             }
             Err(e) => {
-                self.archive_status = OpStatus::Err(e.to_string());
+                self.archive.status = OpStatus::Err(e.to_string());
             }
         }
     }
@@ -217,7 +238,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Decryption private key",
-                &mut self.extract_privkey,
+                &mut self.archive.extract_privkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -226,8 +247,8 @@ impl PqfileApp {
             pp_submitted = passphrase_row(
                 ui,
                 "Key passphrase:",
-                &mut self.extract_privkey_passphrase,
-                &mut self.extract_privkey_passphrase_visible,
+                &mut self.archive.extract_passphrase,
+                &mut self.archive.extract_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -235,14 +256,14 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Encrypted archive (.pqf)",
-                &mut self.extract_input,
+                &mut self.archive.extract_input,
                 "PQF",
                 &["pqf"],
                 dark,
             );
             ui.add_space(4.0);
             ui.checkbox(
-                &mut self.extract_list_only,
+                &mut self.archive.extract_list_only,
                 RichText::new("List contents only (do not extract)")
                     .size(13.0)
                     .color(c_subtext(dark)),
@@ -250,8 +271,8 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.extract_privkey.loaded() && self.extract_input.loaded();
-        let btn_label = if self.extract_list_only {
+        let ready = self.archive.extract_privkey.loaded() && self.archive.extract_input.loaded();
+        let btn_label = if self.archive.extract_list_only {
             "🔍  List Contents"
         } else {
             "📂  Extract Files"
@@ -276,7 +297,7 @@ impl PqfileApp {
             self.do_archive_extract();
         }
 
-        if !self.extract_result.is_empty() {
+        if !self.archive.extract_result.is_empty() {
             ui.add_space(8.0);
             section_label(ui, "CONTENTS", dark);
             card(ui, c_card(dark), c_surface1(dark), |ui| {
@@ -284,7 +305,7 @@ impl PqfileApp {
                     .max_height(200.0)
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(&self.extract_result)
+                            RichText::new(&self.archive.extract_result)
                                 .size(12.0)
                                 .color(c_text(dark))
                                 .monospace(),
@@ -293,40 +314,35 @@ impl PqfileApp {
             });
         }
 
-        show_status(ui, &self.extract_status, dark);
+        show_status(ui, &self.archive.extract_status, dark);
     }
 
     fn do_archive_extract(&mut self) {
         let priv_pem = match self
+            .archive
             .extract_privkey
             .as_str()
             .map(|s| zeroize::Zeroizing::new(s.to_owned()))
         {
             Some(s) => s,
             None => {
-                self.extract_status = OpStatus::Err("Load a private key first.".to_owned());
+                self.archive.extract_status = OpStatus::Err("Load a private key first.".to_owned());
                 return;
             }
         };
-        let data = match self.extract_input.data.clone() {
+        let data = match self.archive.extract_input.data.clone() {
             Some(d) => d,
             None => {
-                self.extract_status =
+                self.archive.extract_status =
                     OpStatus::Err("Choose an archive .pqf file first.".to_owned());
                 return;
             }
         };
-        let passphrase = if self.extract_privkey_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.extract_privkey_passphrase).clone(),
-            ))
-        };
+        let passphrase = crate::widgets::take_passphrase(&mut self.archive.extract_passphrase);
 
         use std::io::Cursor;
 
-        if self.extract_list_only {
+        if self.archive.extract_list_only {
             match archive::list(
                 &priv_pem,
                 Cursor::new(&data),
@@ -337,26 +353,27 @@ impl PqfileApp {
                     for e in &entries {
                         listing.push_str(&format!("{:<50}  {} bytes\n", e.path, e.file_size));
                     }
-                    self.extract_result = listing;
-                    self.extract_status =
+                    self.archive.extract_result = listing;
+                    self.archive.extract_status =
                         OpStatus::Ok(format!("Archive contains {} file(s).", entries.len()));
                 }
                 Err(e) => {
-                    self.extract_result.clear();
-                    self.extract_status = OpStatus::Err(e.to_string());
+                    self.archive.extract_result.clear();
+                    self.archive.extract_status = OpStatus::Err(e.to_string());
                 }
             }
             return;
         }
 
         // Full extraction
-        self.extract_result.clear();
+        self.archive.extract_result.clear();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             use std::path::PathBuf;
             let out_dir = if self.settings.output_dir.is_empty() {
-                self.extract_input
+                self.archive
+                    .extract_input
                     .path
                     .as_ref()
                     .and_then(|p| p.parent())
@@ -376,14 +393,14 @@ impl PqfileApp {
                 !self.settings.confirm_overwrite,
             ) {
                 Ok(paths) => {
-                    self.extract_status = OpStatus::Ok(format!(
+                    self.archive.extract_status = OpStatus::Ok(format!(
                         "Extracted {} file(s) to {}",
                         paths.len(),
                         out_dir.display()
                     ));
                 }
                 Err(e) => {
-                    self.extract_status = OpStatus::Err(e.to_string());
+                    self.archive.extract_status = OpStatus::Err(e.to_string());
                 }
             }
         }
@@ -404,11 +421,11 @@ impl PqfileApp {
                             .unwrap_or_else(|| path.clone());
                         download_bytes(&filename, bytes);
                     }
-                    self.extract_status =
+                    self.archive.extract_status =
                         OpStatus::Ok(format!("Downloaded {} file(s).", files.len()));
                 }
                 Err(e) => {
-                    self.extract_status = OpStatus::Err(e.to_string());
+                    self.archive.extract_status = OpStatus::Err(e.to_string());
                 }
             }
         }

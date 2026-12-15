@@ -1,0 +1,17 @@
+# Exact Rust toolchain for local builds and CI, so release binaries never
+# build on "whatever stable is current that day". CI reads `channel` from this
+# file (.github/actions/setup-rust); bump it here, in one place, after a local
+# `rustup update` and a green clippy + test run.
+#
+# Jobs that intentionally use another toolchain bypass this file: the fuzz job
+# (nightly) passes an explicit `toolchain:` to setup-rust, which sets a
+# `rustup override` that outranks this file. Locally, use
+# `cargo +nightly fuzz run <target> --fuzz-dir fuzz`. OSS-Fuzz's
+# base-builder-rust image sets RUSTUP_TOOLCHAIN, so it ignores this file.
+#
+# Targets are left to the workflows (setup-rust `targets:`); add one locally
+# with `rustup target add <target>`, which applies to this toolchain.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

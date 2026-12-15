@@ -1,47 +1,52 @@
-//! FIDO2 UI glue shared by the Encrypt and Decrypt tabs (native, `fido2` feature only).
+//! FIDO2 UI glue for the shared second-factor card (native, `fido2` feature only).
 //!
 //! CTAP2 device I/O itself lives in `crate::fido2`; this module only draws
 //! widgets and manages the background job for the one action that touches
 //! hardware directly here (enrollment - secret *derivation* happens inside
 //! each tab's own encrypt/decrypt worker thread, once per batch).
 
-use crate::app::PqfileApp;
 use crate::colors::{c_card, c_red, c_subtext, c_surface1, c_text};
+use crate::tabs::second_factor::{hint, SecondFactorState};
 use crate::types::{Fido2Pending, FileInput, OpStatus};
 use crate::widgets::card;
 use eframe::egui::{self, RichText};
 use std::sync::{Arc, Mutex};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-impl PqfileApp {
+/// State for the "Enroll New Token" widget, one enrollment flow shared by
+/// both the Encrypt and Decrypt tabs.
+#[derive(Default)]
+pub(crate) struct Fido2EnrollState {
+    pub(crate) pin: Zeroizing<String>,
+    pub(crate) use_pin: bool,
+    pub(crate) status: OpStatus,
+    pub(crate) pending: Option<Fido2Pending<()>>,
+}
+
+impl Fido2EnrollState {
     /// Polled once per frame from the main update loop: drains the enroll
-    /// job's result (if any) into `fido2_enroll_status`.
-    pub(crate) fn poll_fido2_jobs(&mut self) {
-        if let Some(pending) = &self.fido2_enroll_pending {
-            let taken = pending.lock().unwrap().take();
-            if let Some(result) = taken {
-                self.fido2_enroll_status = match result {
-                    Ok(()) => OpStatus::Ok(
-                        "Enrollment created. Touch the token again whenever you use it.".to_owned(),
-                    ),
-                    Err(e) => OpStatus::Err(e),
-                };
-                self.fido2_enroll_pending = None;
-            }
-        }
+    /// job's result (if any) into `status`.
+    pub(crate) fn poll(&mut self) {
+        let Some(result) = self.pending.as_ref().and_then(|p| p.lock().unwrap().take()) else {
+            return;
+        };
+        self.status = match result {
+            Ok(()) => OpStatus::Ok(
+                "Enrollment created. Touch the token again whenever you use it.".to_owned(),
+            ),
+            Err(e) => OpStatus::Err(e),
+        };
+        self.pending = None;
     }
 
-    /// "Enroll New Token…" button and status line, shared by both tabs. Only
-    /// touches the global `fido2_enroll_*` fields, not either tab's own
-    /// enrollment-file/PIN fields, so it's safe to call from either tab's
-    /// method without a borrow conflict.
-    fn show_fido2_enroll_widget(&mut self, ui: &mut egui::Ui, dark: bool) {
-        let running = self.fido2_enroll_pending.is_some();
+    /// "Enroll New Token…" button and status line.
+    fn show(&mut self, ui: &mut egui::Ui, dark: bool) {
+        let running = self.pending.is_some();
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.fido2_enroll_use_pin, "Token requires a PIN");
-            if self.fido2_enroll_use_pin {
+            ui.checkbox(&mut self.use_pin, "Token requires a PIN");
+            if self.use_pin {
                 ui.add(
-                    egui::TextEdit::singleline(&mut *self.fido2_enroll_pin)
+                    egui::TextEdit::singleline(&mut *self.pin)
                         .password(true)
                         .hint_text("PIN")
                         .desired_width(100.0),
@@ -64,7 +69,7 @@ impl PqfileApp {
             )
             .clicked()
         {
-            self.start_fido2_enroll(ui.ctx());
+            self.start(ui.ctx());
         }
         if running {
             ui.add_space(4.0);
@@ -77,10 +82,10 @@ impl PqfileApp {
                 );
             });
         }
-        crate::widgets::show_status(ui, &self.fido2_enroll_status, dark);
+        crate::widgets::show_status(ui, &self.status, dark);
     }
 
-    fn start_fido2_enroll(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Save FIDO2 enrollment file")
             .set_file_name("fido2-enrollment.txt")
@@ -89,14 +94,12 @@ impl PqfileApp {
             return;
         };
         let pin: Option<Zeroizing<String>> =
-            if self.fido2_enroll_use_pin && !self.fido2_enroll_pin.is_empty() {
-                Some(Zeroizing::new((*self.fido2_enroll_pin).clone()))
-            } else {
-                None
-            };
+            (self.use_pin && !self.pin.is_empty()).then(|| Zeroizing::new((*self.pin).clone()));
+        // The PIN now lives only in the worker's copy.
+        self.pin.zeroize();
         let pending: Fido2Pending<()> = Arc::new(Mutex::new(None));
-        self.fido2_enroll_pending = Some(Arc::clone(&pending));
-        self.fido2_enroll_status = OpStatus::None;
+        self.pending = Some(Arc::clone(&pending));
+        self.status = OpStatus::None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = crate::fido2::enroll(&path, pin.as_deref().map(String::as_str))
@@ -105,51 +108,35 @@ impl PqfileApp {
             ctx.request_repaint();
         });
     }
+}
 
-    pub(crate) fn show_encrypt_fido2_second_factor(&mut self, ui: &mut egui::Ui, dark: bool) {
-        crate::widgets::file_row(
-            ui,
-            "Enrollment file",
-            &mut self.encrypt_fido2_enrollment,
-            "Enrollment",
-            &[],
-            dark,
-        );
-        show_pin_field_if_needed(
-            ui,
-            dark,
-            &self.encrypt_fido2_enrollment,
-            &mut self.encrypt_fido2_pin,
-        );
-        ui.add_space(6.0);
-        self.show_fido2_enroll_widget(ui, dark);
-        ui.label(
-            RichText::new(
-                "Decryption will require touching this same physical token in addition to \
-                 the passphrase.",
-            )
-            .size(11.5)
-            .color(c_subtext(dark)),
-        );
-    }
-
-    pub(crate) fn show_decrypt_fido2_second_factor(&mut self, ui: &mut egui::Ui, dark: bool) {
-        crate::widgets::file_row(
-            ui,
-            "Enrollment file",
-            &mut self.decrypt_fido2_enrollment,
-            "Enrollment",
-            &[],
-            dark,
-        );
-        show_pin_field_if_needed(
+/// The FIDO2 branch of the second-factor card: enrollment file, PIN (when
+/// the enrollment needs one), and the enroll widget.
+pub(crate) fn show_fido2_factor(
+    ui: &mut egui::Ui,
+    dark: bool,
+    factor: &mut SecondFactorState,
+    enroll: &mut Fido2EnrollState,
+    encrypting: bool,
+) {
+    crate::widgets::file_row(
+        ui,
+        "Enrollment file",
+        &mut factor.fido2_enrollment,
+        "Enrollment",
+        &[],
+        dark,
+    );
+    show_pin_field_if_needed(ui, dark, &factor.fido2_enrollment, &mut factor.fido2_pin);
+    ui.add_space(6.0);
+    enroll.show(ui, dark);
+    if encrypting {
+        hint(
             ui,
             dark,
-            &self.decrypt_fido2_enrollment,
-            &mut self.decrypt_fido2_pin,
+            "Decryption will require touching this same physical token in addition to \
+             the passphrase.",
         );
-        ui.add_space(6.0);
-        self.show_fido2_enroll_widget(ui, dark);
     }
 }
 

@@ -26,9 +26,9 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (pinned for 1.100.1) # zizmor: ignore[ref-version-mismatch]
-        with:
-          toolchain: 1.100.1
+      # Toolchain comes from rust-toolchain.toml, same as the release
+      # binaries. No Cargo cache: this job holds the publish credential.
+      - uses: $/.github/actions/setup-rust
 
       # Idempotency guard: check crates.io REST API (not the sparse index, which lags).
       # Skips publishing any crate that is already present, so re-running the workflow

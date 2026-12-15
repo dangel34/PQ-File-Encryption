@@ -3,6 +3,17 @@ use crate::colors::{c_accent, c_bg, c_subtext, c_surface0, c_surface1, c_text};
 use crate::types::{tab_label, Tab, ALL_TABS};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
 
+/// Command palette (Ctrl/Cmd+K) state.
+#[derive(Default)]
+pub(crate) struct PaletteState {
+    pub(crate) open: bool,
+    pub(crate) query: String,
+    pub(crate) selected: usize,
+    /// Set when the palette opens; consumed (and cleared) the next frame to
+    /// focus the search box exactly once, rather than every frame.
+    pub(crate) focus_pending: bool,
+}
+
 impl PqfileApp {
     /// Opens or closes the command palette from the global Ctrl/Cmd+K
     /// shortcut. Declining to open it while another modal (About, Legal,
@@ -12,28 +23,28 @@ impl PqfileApp {
         if !ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
             return;
         }
-        if self.command_palette_open {
+        if self.palette.open {
             self.close_command_palette();
             return;
         }
         if !self.show_about && !self.show_legal && self.help_modal_open.is_none() {
-            self.command_palette_open = true;
-            self.command_palette_focus_pending = true;
+            self.palette.open = true;
+            self.palette.focus_pending = true;
         }
     }
 
     fn close_command_palette(&mut self) {
-        self.command_palette_open = false;
-        self.command_palette_query.clear();
-        self.command_palette_selected = 0;
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
     }
 
     pub(crate) fn show_command_palette(&mut self, ctx: &egui::Context, dark: bool) {
-        if !self.command_palette_open {
+        if !self.palette.open {
             return;
         }
 
-        let query_lower = self.command_palette_query.to_lowercase();
+        let query_lower = self.palette.query.to_lowercase();
         let matches: Vec<Tab> = ALL_TABS
             .into_iter()
             .filter(|t| {
@@ -41,7 +52,7 @@ impl PqfileApp {
             })
             .collect();
         if !matches.is_empty() {
-            self.command_palette_selected = self.command_palette_selected.min(matches.len() - 1);
+            self.palette.selected = self.palette.selected.min(matches.len() - 1);
         }
 
         let mut chosen: Option<Tab> = None;
@@ -56,16 +67,15 @@ impl PqfileApp {
                 close = true;
             }
             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) && !matches.is_empty() {
-                self.command_palette_selected =
-                    (self.command_palette_selected + 1).min(matches.len() - 1);
+                self.palette.selected = (self.palette.selected + 1).min(matches.len() - 1);
                 navigated = true;
             }
             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                self.command_palette_selected = self.command_palette_selected.saturating_sub(1);
+                self.palette.selected = self.palette.selected.saturating_sub(1);
                 navigated = true;
             }
             if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
-                if let Some(t) = matches.get(self.command_palette_selected) {
+                if let Some(t) = matches.get(self.palette.selected) {
                     chosen = Some(*t);
                 }
             }
@@ -86,16 +96,16 @@ impl PqfileApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.command_palette_query)
+                    egui::TextEdit::singleline(&mut self.palette.query)
                         .hint_text("Jump to a tab\u{2026}")
                         .desired_width(ui.available_width()),
                 );
                 // Focused once, right when the palette opens - not every
                 // frame, or the text box could never lose focus to anything
                 // else while the window is up.
-                if self.command_palette_focus_pending {
+                if self.palette.focus_pending {
                     resp.request_focus();
-                    self.command_palette_focus_pending = false;
+                    self.palette.focus_pending = false;
                 }
                 ui.add_space(6.0);
                 ui.separator();
@@ -113,7 +123,7 @@ impl PqfileApp {
                     .max_height(260.0)
                     .show(ui, |ui| {
                         for (i, tab) in matches.iter().enumerate() {
-                            let selected = i == self.command_palette_selected;
+                            let selected = i == self.palette.selected;
                             let fill = if selected {
                                 c_surface1(dark)
                             } else {

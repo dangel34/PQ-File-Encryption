@@ -154,13 +154,11 @@ const HEADER_PREFIX_LEN: usize = 7;
 /// Fixed suffix: NONCE(12) + ORIGINAL_SIZE(8) = 20 bytes.
 const HEADER_SUFFIX_LEN: usize = 20;
 
-// These constants are used in the library tests (cfg(test) blocks in encrypt.rs
-// and decrypt.rs). The dead_code lint fires because tests are compiled as a
-// separate crate target and the compiler does not see the cross-crate use.
-#[allow(dead_code)]
+// The 512 and 1024 lengths are only needed by unit tests in encrypt.rs.
+#[cfg(test)]
 pub(crate) const HEADER_LEN_512: usize = HEADER_PREFIX_LEN + KEM_CT_LEN_512 + HEADER_SUFFIX_LEN;
 pub(crate) const HEADER_LEN_768: usize = HEADER_PREFIX_LEN + KEM_CT_LEN_768 + HEADER_SUFFIX_LEN;
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const HEADER_LEN_1024: usize = HEADER_PREFIX_LEN + KEM_CT_LEN_1024 + HEADER_SUFFIX_LEN;
 /// Extra bytes added to any header when version is VERSION_V5 (the chunk_size u32 field).
 pub const V5_CHUNK_SIZE_FIELD_LEN: usize = 4;
@@ -979,6 +977,114 @@ pub(crate) fn make_chunk_aad(
     }
 }
 
+// ── Per-chunk STREAM AEAD ────────────────────────────────────────────────────
+//
+// Every chunked layout (v3/v4/v5/v6/v7/v8/v9/v10/tlock) seals and opens its
+// payload chunks through these two functions, so the per-chunk nonce
+// derivation ([`chunk_nonce`]) and associated data ([`make_chunk_aad`]) are
+// built in exactly one place. Both work in place on the caller's buffer
+// (`AeadInOut`), allocate nothing, and leave zeroization of the buffer to the
+// caller, exactly as the inlined code they replaced did.
+
+/// Length of the Poly1305 tag that follows every chunk's ciphertext.
+pub(crate) const CHUNK_TAG_LEN: usize = 16;
+
+/// Encrypts `buf` in place as STREAM chunk `counter` and returns its tag.
+///
+/// The nonce is [`chunk_nonce`]`(base_nonce, counter)` and the associated data
+/// is [`make_chunk_aad`]`(counter, is_last, key_commitment)`. On return `buf`
+/// holds the ciphertext; the caller writes it followed by the returned tag.
+#[inline]
+pub(crate) fn seal_chunk(
+    cipher: &chacha20poly1305::ChaCha20Poly1305,
+    base_nonce: &[u8; BASE_NONCE_LEN],
+    counter: u32,
+    is_last: bool,
+    key_commitment: &[u8; 32],
+    buf: &mut [u8],
+) -> Result<[u8; CHUNK_TAG_LEN], PqfileError> {
+    use chacha20poly1305::aead::AeadInOut;
+
+    let cn = chunk_nonce(base_nonce, counter);
+    let (aad_buf, aad_len) = make_chunk_aad(counter, is_last, key_commitment);
+    let tag = cipher
+        .encrypt_inout_detached(
+            cn.as_slice().try_into().expect("12-byte nonce"),
+            &aad_buf[..aad_len],
+            buf.into(),
+        )
+        .map_err(|_| PqfileError::EncryptionFailure)?;
+    let mut out = [0u8; CHUNK_TAG_LEN];
+    out.copy_from_slice(tag.as_ref());
+    Ok(out)
+}
+
+/// Why [`open_chunk`] rejected a chunk. Callers map this to their own error
+/// type, since the streaming decryptors, the seekable reader and resume each
+/// report failures differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkOpenError {
+    /// The chunk is shorter than a tag, so it cannot even be authenticated.
+    TooShort,
+    /// The tag did not verify under this key, nonce and associated data.
+    Unauthenticated,
+}
+
+impl ChunkOpenError {
+    /// The error a sequential streaming decryptor reports for chunk `counter`.
+    ///
+    /// A final chunk that fails to authenticate after at least one earlier
+    /// chunk did is the signature of a stream cut at a chunk boundary (the
+    /// real last chunk was dropped, so the previous one is now read with
+    /// `is_last = true`), and is reported as [`PqfileError::Truncated`].
+    /// Everything else is [`PqfileError::DecryptionFailure`].
+    pub(crate) fn stream_error(self, counter: u32, is_last: bool) -> PqfileError {
+        match self {
+            ChunkOpenError::Unauthenticated if is_last && counter > 0 => PqfileError::Truncated,
+            ChunkOpenError::TooShort | ChunkOpenError::Unauthenticated => {
+                PqfileError::DecryptionFailure
+            }
+        }
+    }
+}
+
+/// Authenticates and decrypts STREAM chunk `counter` in place.
+///
+/// `chunk` is the on-disk chunk: ciphertext followed by its
+/// [`CHUNK_TAG_LEN`]-byte tag. On success returns the plaintext length `n`,
+/// with the plaintext in `chunk[..n]` (the tag bytes are left untouched). On
+/// failure the buffer's ciphertext bytes are unspecified but never
+/// unauthenticated plaintext the caller may use.
+#[inline]
+pub(crate) fn open_chunk(
+    cipher: &chacha20poly1305::ChaCha20Poly1305,
+    base_nonce: &[u8; BASE_NONCE_LEN],
+    counter: u32,
+    is_last: bool,
+    key_commitment: &[u8; 32],
+    chunk: &mut [u8],
+) -> Result<usize, ChunkOpenError> {
+    use chacha20poly1305::aead::AeadInOut;
+
+    let pt_len = chunk
+        .len()
+        .checked_sub(CHUNK_TAG_LEN)
+        .ok_or(ChunkOpenError::TooShort)?;
+    let (ct, tag) = chunk.split_at_mut(pt_len);
+    let tag: &[u8] = tag;
+    let cn = chunk_nonce(base_nonce, counter);
+    let (aad_buf, aad_len) = make_chunk_aad(counter, is_last, key_commitment);
+    cipher
+        .decrypt_inout_detached(
+            cn.as_slice().try_into().expect("12-byte nonce"),
+            &aad_buf[..aad_len],
+            ct.into(),
+            tag.try_into().expect("16-byte tag"),
+        )
+        .map_err(|_| ChunkOpenError::Unauthenticated)?;
+    Ok(pt_len)
+}
+
 /// Fills `buf` from `reader`, returning the number of bytes read.
 /// Reads until the buffer is full or EOF is reached.
 pub(crate) fn fill_chunk<R: Read + ?Sized>(
@@ -1043,6 +1149,78 @@ pub(crate) fn hybrid_hkdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunk_cipher() -> chacha20poly1305::ChaCha20Poly1305 {
+        use chacha20poly1305::KeyInit;
+        chacha20poly1305::ChaCha20Poly1305::new(&[7u8; 32].into())
+    }
+
+    #[test]
+    fn seal_open_chunk_roundtrip_in_place() {
+        let cipher = chunk_cipher();
+        let base = [1u8; BASE_NONCE_LEN];
+        let kc = [9u8; 32];
+        for (counter, is_last) in [(0u32, false), (0, true), (5, false), (5, true)] {
+            let mut buf = b"hello chunk".to_vec();
+            let tag = seal_chunk(&cipher, &base, counter, is_last, &kc, &mut buf).unwrap();
+            assert_ne!(&buf[..], b"hello chunk");
+            buf.extend_from_slice(&tag);
+            let n = open_chunk(&cipher, &base, counter, is_last, &kc, &mut buf).unwrap();
+            assert_eq!(&buf[..n], b"hello chunk");
+        }
+    }
+
+    #[test]
+    fn open_chunk_binds_counter_last_flag_and_commitment() {
+        let cipher = chunk_cipher();
+        let base = [2u8; BASE_NONCE_LEN];
+        let kc = [3u8; 32];
+        let mut sealed = vec![0x55u8; 40];
+        let tag = seal_chunk(&cipher, &base, 0, false, &kc, &mut sealed).unwrap();
+        sealed.extend_from_slice(&tag);
+        let cases: [(u32, bool, [u8; 32]); 3] =
+            [(1, false, kc), (0, true, kc), (0, false, [4u8; 32])];
+        for (counter, is_last, commitment) in cases {
+            let mut buf = sealed.clone();
+            assert_eq!(
+                open_chunk(&cipher, &base, counter, is_last, &commitment, &mut buf),
+                Err(ChunkOpenError::Unauthenticated)
+            );
+        }
+    }
+
+    #[test]
+    fn open_chunk_rejects_short_chunk_and_maps_stream_errors() {
+        let cipher = chunk_cipher();
+        let mut short = [0u8; CHUNK_TAG_LEN - 1];
+        assert_eq!(
+            open_chunk(
+                &cipher,
+                &[0u8; BASE_NONCE_LEN],
+                0,
+                true,
+                &[0u8; 32],
+                &mut short
+            ),
+            Err(ChunkOpenError::TooShort)
+        );
+        assert!(matches!(
+            ChunkOpenError::TooShort.stream_error(3, true),
+            PqfileError::DecryptionFailure
+        ));
+        assert!(matches!(
+            ChunkOpenError::Unauthenticated.stream_error(3, true),
+            PqfileError::Truncated
+        ));
+        assert!(matches!(
+            ChunkOpenError::Unauthenticated.stream_error(0, true),
+            PqfileError::DecryptionFailure
+        ));
+        assert!(matches!(
+            ChunkOpenError::Unauthenticated.stream_error(3, false),
+            PqfileError::DecryptionFailure
+        ));
+    }
 
     #[test]
     fn fill_chunk_vec_allocation_follows_data_not_header() {

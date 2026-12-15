@@ -1,31 +1,37 @@
-//! WebAuthn PRF UI glue shared by the Encrypt and Decrypt tabs (wasm32 only).
+//! WebAuthn PRF UI glue for the shared second-factor card (wasm32 with the
+//! off-by-default `webauthn-prf` feature only).
 //!
 //! The browser-native equivalent of `tabs::fido2_ui` - the actual
 //! `navigator.credentials` calls live in `crate::webauthn`; this module only
-//! draws widgets and manages the pending state for the two actions that need
-//! an async browser round trip: registering a new passkey here (secret
+//! draws widgets and manages the pending state for the one action that needs
+//! an async browser round trip here: registering a new passkey (secret
 //! *derivation* for an encrypt/decrypt batch happens in each tab's own
 //! `poll_encrypt_webauthn`/`poll_decrypt_webauthn`, once per batch).
 
-use crate::app::PqfileApp;
 use crate::colors::{c_subtext, c_text};
+use crate::tabs::second_factor::{hint, SecondFactorState};
 use crate::types::{OpStatus, WebAuthnPending};
 use eframe::egui::{self, RichText};
 
-impl PqfileApp {
+/// State for the "Register Passkey" widget, one registration flow shared by
+/// both the Encrypt and Decrypt tabs.
+#[derive(Default)]
+pub(crate) struct WebAuthnEnrollState {
+    pub(crate) status: OpStatus,
+    pub(crate) pending: Option<WebAuthnPending<crate::webauthn::Enrollment>>,
+}
+
+impl WebAuthnEnrollState {
     /// Polled once per frame from the main update loop: drains the
-    /// registration job's result (if any) into `webauthn_enroll_status`,
-    /// saving the resulting enrollment file (a browser download - there is no
-    /// filesystem path to write to on wasm) on success.
-    pub(crate) fn poll_webauthn_enroll_job(&mut self) {
-        let Some(pending) = &self.webauthn_enroll_pending else {
+    /// registration job's result (if any) into `status`, saving the resulting
+    /// enrollment file (a browser download - there is no filesystem path to
+    /// write to on wasm) on success.
+    pub(crate) fn poll(&mut self) {
+        let Some(result) = self.pending.as_ref().and_then(|p| p.lock().unwrap().take()) else {
             return;
         };
-        let Some(result) = pending.lock().unwrap().take() else {
-            return;
-        };
-        self.webauthn_enroll_pending = None;
-        self.webauthn_enroll_status = match result {
+        self.pending = None;
+        self.status = match result {
             Ok(enrollment) => {
                 let bytes = enrollment.serialize().into_bytes();
                 match crate::widgets::save_result("webauthn-enrollment.txt", &bytes, None, false) {
@@ -41,12 +47,9 @@ impl PqfileApp {
         };
     }
 
-    /// "Register Passkey…" button and status line, shared by both tabs. Only
-    /// touches the global `webauthn_enroll_*` fields, not either tab's own
-    /// enrollment-file field, so it's safe to call from either tab's method
-    /// without a borrow conflict.
-    fn show_webauthn_enroll_widget(&mut self, ui: &mut egui::Ui, dark: bool) {
-        let running = self.webauthn_enroll_pending.is_some();
+    /// "Register Passkey…" button and status line.
+    fn show(&mut self, ui: &mut egui::Ui, dark: bool) {
+        let running = self.pending.is_some();
         if ui
             .add_enabled(
                 !running,
@@ -62,7 +65,7 @@ impl PqfileApp {
             )
             .clicked()
         {
-            self.start_webauthn_enroll(ui.ctx());
+            self.start(ui.ctx());
         }
         if running {
             ui.add_space(4.0);
@@ -75,14 +78,14 @@ impl PqfileApp {
                 );
             });
         }
-        crate::widgets::show_status(ui, &self.webauthn_enroll_status, dark);
+        crate::widgets::show_status(ui, &self.status, dark);
     }
 
-    fn start_webauthn_enroll(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context) {
         let pending: WebAuthnPending<crate::webauthn::Enrollment> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
-        self.webauthn_enroll_pending = Some(std::sync::Arc::clone(&pending));
-        self.webauthn_enroll_status = OpStatus::None;
+        self.pending = Some(std::sync::Arc::clone(&pending));
+        self.status = OpStatus::None;
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = crate::webauthn::register().await;
@@ -90,38 +93,33 @@ impl PqfileApp {
             ctx.request_repaint();
         });
     }
+}
 
-    pub(crate) fn show_encrypt_webauthn_second_factor(&mut self, ui: &mut egui::Ui, dark: bool) {
-        crate::widgets::file_row(
+/// The passkey branch of the second-factor card: enrollment file and the
+/// register widget.
+pub(crate) fn show_webauthn_factor(
+    ui: &mut egui::Ui,
+    dark: bool,
+    factor: &mut SecondFactorState,
+    enroll: &mut WebAuthnEnrollState,
+    encrypting: bool,
+) {
+    crate::widgets::file_row(
+        ui,
+        "Enrollment file",
+        &mut factor.webauthn_enrollment,
+        "Enrollment",
+        &[],
+        dark,
+    );
+    ui.add_space(6.0);
+    enroll.show(ui, dark);
+    if encrypting {
+        hint(
             ui,
-            "Enrollment file",
-            &mut self.encrypt_webauthn_enrollment,
-            "Enrollment",
-            &[],
             dark,
+            "Decryption will require presenting this same passkey in addition to the \
+             passphrase.",
         );
-        ui.add_space(6.0);
-        self.show_webauthn_enroll_widget(ui, dark);
-        ui.label(
-            RichText::new(
-                "Decryption will require presenting this same passkey in addition to the \
-                 passphrase.",
-            )
-            .size(11.5)
-            .color(c_subtext(dark)),
-        );
-    }
-
-    pub(crate) fn show_decrypt_webauthn_second_factor(&mut self, ui: &mut egui::Ui, dark: bool) {
-        crate::widgets::file_row(
-            ui,
-            "Enrollment file",
-            &mut self.decrypt_webauthn_enrollment,
-            "Enrollment",
-            &[],
-            dark,
-        );
-        ui.add_space(6.0);
-        self.show_webauthn_enroll_widget(ui, dark);
     }
 }

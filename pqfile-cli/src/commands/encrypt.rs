@@ -11,8 +11,8 @@ use pqfile::{encrypt, format, revoke};
 use crate::commands::cert::resolve_cert_with_ca;
 use crate::config::load_config;
 use crate::io_util::{
-    derive_fido2_secret, emit_json_ok, ensure_overwrite_allowed, open_reader, read_keyfile,
-    write_private_file, AtomicOutput, CliOutput, PARALLEL_BATCH_SIZE,
+    emit_json_ok, ensure_overwrite_allowed, open_reader, write_private_file, AtomicFileWriter,
+    CliOutput, LoadedFactor, PARALLEL_BATCH_SIZE,
 };
 use crate::json_util::{json_object, kv_raw, kv_str};
 use crate::prompts::prompt_new_passphrase;
@@ -367,9 +367,7 @@ fn write_fec_sidecar_if_requested(
     fec_path.push(".fec");
     // Atomic like the .pqf itself: a plain write follows a symlink planted at
     // `<out>.fec` and leaves a torn sidecar if interrupted.
-    let mut out = crate::io_util::AtomicOutput::new(Path::new(&fec_path))?;
-    io::Write::write_all(&mut out, &sidecar)?;
-    out.commit()?;
+    pqfile::atomic_output::write_atomic(Path::new(&fec_path), &sidecar)?;
     Ok(())
 }
 
@@ -462,41 +460,17 @@ fn run_encrypt_passphrase(
     let mut reader = MaybePadded::new(&mut *raw_reader, opts.pad, original_size)?;
     let mut writer = CliOutput::new(to_stdout, &out_path)?;
     // p=4 matches the library default; --kdf-mem / --kdf-time only tune m and t.
-    if let Some(ref kf_path) = opts.keyfile {
-        let keyfile = read_keyfile(kf_path)?;
-        encrypt::encrypt_stream_passphrase_keyfile_with_params(
-            passphrase,
-            &keyfile,
-            opts.kdf_mem,
-            opts.kdf_time,
-            4,
-            original_size,
-            &mut reader,
-            &mut writer,
-        )?;
-    } else if let Some(ref fido2_path) = opts.fido2 {
-        let hmac_secret = derive_fido2_secret(fido2_path)?;
-        encrypt::encrypt_stream_passphrase_fido2_with_params(
-            passphrase,
-            &hmac_secret,
-            opts.kdf_mem,
-            opts.kdf_time,
-            4,
-            original_size,
-            &mut reader,
-            &mut writer,
-        )?;
-    } else {
-        encrypt::encrypt_stream_passphrase_with_params(
-            passphrase,
-            opts.kdf_mem,
-            opts.kdf_time,
-            4,
-            original_size,
-            &mut reader,
-            &mut writer,
-        )?;
-    }
+    let factor = LoadedFactor::load(opts.keyfile.as_deref(), opts.fido2.as_deref())?;
+    encrypt::encrypt_stream_passphrase_with_factor(
+        passphrase,
+        factor.as_factor(),
+        opts.kdf_mem,
+        opts.kdf_time,
+        4,
+        original_size,
+        &mut reader,
+        &mut writer,
+    )?;
     writer.commit()?;
     write_fec_sidecar_if_requested(opts.fec, to_stdout, &out_path)?;
     // Passphrase mode has no recipient key pair to fingerprint at all.
@@ -953,7 +927,7 @@ fn encrypt_one_file(
     };
     ensure_overwrite_allowed(out_path, false, opts.force)?;
     let mut reader = BufReader::new(std::fs::File::open(file_path)?);
-    let mut writer = AtomicOutput::new(out_path)?;
+    let mut writer = AtomicFileWriter::new(out_path)?;
     let result = if opts.compress {
         encrypt::encrypt_stream_compressed(
             pubkey_pem,

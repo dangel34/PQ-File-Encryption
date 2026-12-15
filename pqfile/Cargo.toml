@@ -17,7 +17,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [dependencies]
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
-chacha20poly1305 = "0.11"
+# `zeroize`: wipe the AEAD key when a cipher is dropped. Off by default in
+# both crates; without it every ChaCha20Poly1305/Aes256Gcm instance left its
+# 32-byte key in freed memory.
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 getrandom = { workspace = true }
 zeroize = { version = "1", features = ["derive"] }
 pem = "4.0.1"
@@ -27,7 +30,7 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 thiserror = "2"
 sha3 = "0.12"
 argon2 = { version = "0.6", features = ["zeroize"] }
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 # >=0.1.1 required: 0.1.0-rc.3 and earlier carry a Decompose timing side-channel
 # (RUSTSEC-2025-0144) and a signature-malleability regression (GHSA-5x2r-hc65-25f9),
 # both fixed by 0.1.0-rc.4. Do not loosen this floor.

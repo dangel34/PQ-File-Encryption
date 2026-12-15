@@ -161,6 +161,37 @@ fn build_signed_blob(
     Ok(blob)
 }
 
+/// Splits a decrypted entry into its record, the exact record bytes that were
+/// signed, and the signature.
+///
+/// Layout is `record_bytes || sig_len(2 LE) || sig_bytes`. `record_bytes`
+/// has variable-length fields (command, key fingerprint), so its own length
+/// can only be recovered by parsing it forward, not by assuming a fixed
+/// offset from either end of the blob.
+fn split_signed_blob(signed_blob: &[u8]) -> Result<(AuditRecord, &[u8], &[u8]), PqfileError> {
+    let (record, record_len) = AuditRecord::parse_prefix(signed_blob)?;
+    if signed_blob.len() < record_len + 2 {
+        return Err(PqfileError::AuditLogInvalid(
+            "decrypted blob too short for a signature length field".to_string(),
+        ));
+    }
+    let sig_len = u16::from_le_bytes(
+        signed_blob[record_len..record_len + 2]
+            .try_into()
+            .expect("2 bytes"),
+    ) as usize;
+    if signed_blob.len() != record_len + 2 + sig_len {
+        return Err(PqfileError::AuditLogInvalid(
+            "signature length does not match the decrypted blob's size".to_string(),
+        ));
+    }
+    Ok((
+        record,
+        &signed_blob[..record_len],
+        &signed_blob[record_len + 2..],
+    ))
+}
+
 fn chain_hash(signed_blob: &[u8]) -> [u8; 32] {
     *blake3::hash(signed_blob).as_bytes()
 }
@@ -405,29 +436,8 @@ pub fn verify_log<R: Read>(
             PqfileError::AuditLogInvalid(format!("entry {index}: could not decrypt: {e}"))
         })?;
 
-        // Layout is record_bytes || sig_len(2 LE) || sig_bytes. record_bytes
-        // has variable-length fields (command, key fingerprint), so its own
-        // length can only be recovered by parsing it forward - not by
-        // assuming a fixed offset from either end of the blob.
-        let (record, record_len) = AuditRecord::parse_prefix(&signed_blob)
+        let (record, record_bytes, sig_bytes) = split_signed_blob(&signed_blob)
             .map_err(|e| PqfileError::AuditLogInvalid(format!("entry {index}: {e}")))?;
-        if signed_blob.len() < record_len + 2 {
-            return Err(PqfileError::AuditLogInvalid(format!(
-                "entry {index}: decrypted blob too short for a signature length field"
-            )));
-        }
-        let sig_len = u16::from_le_bytes(
-            signed_blob[record_len..record_len + 2]
-                .try_into()
-                .expect("2 bytes"),
-        ) as usize;
-        if signed_blob.len() != record_len + 2 + sig_len {
-            return Err(PqfileError::AuditLogInvalid(format!(
-                "entry {index}: signature length does not match the decrypted blob's size"
-            )));
-        }
-        let record_bytes = &signed_blob[..record_len];
-        let sig_bytes = &signed_blob[record_len + 2..];
 
         sign::verify_bytes_in(
             sign::SigDomain::AuditLog,
@@ -470,6 +480,31 @@ pub fn verify_log<R: Read>(
 /// truncated entry (`Ok(n)` with `0 < n < buf.len()`).
 fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize, PqfileError> {
     crate::io_util::fill_or_eof(r, buf).map_err(PqfileError::Io)
+}
+
+// ── Fuzzing entry points ───────────────────────────────────────────────────
+// Compiled only under `cargo fuzz` (RUSTFLAGS --cfg fuzzing), so they never
+// appear in the published API. A log entry is only parsed after it has been
+// decrypted, so these hand the post-decryption parsing raw bytes instead of
+// spending every exec in ML-KEM and AEAD. Signature verification is not
+// covered here: it is `sign::verify_bytes_in`, not this module's parsing.
+
+/// Splits a decrypted entry exactly as [`verify_log`] does, returning the
+/// record, the signed record bytes and the signature.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_split_signed_blob(
+    signed_blob: &[u8],
+) -> Result<(AuditRecord, Vec<u8>, Vec<u8>), PqfileError> {
+    let (record, record_bytes, sig) = split_signed_blob(signed_blob)?;
+    Ok((record, record_bytes.to_vec(), sig.to_vec()))
+}
+
+/// Serializes a record as the signer does.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_record_to_bytes(record: &AuditRecord) -> Result<Vec<u8>, PqfileError> {
+    record.to_bytes()
 }
 
 #[cfg(test)]

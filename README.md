@@ -448,14 +448,14 @@ pqfile rekey -k old_privkey.pem -r new_pubkey.pem -o new.pqf old.pqf
 
 Decapsulates the session key with the old private key, re-encapsulates it under the new public key, and rewrites only the header. Payload bytes are not decrypted. Useful for key rotation.
 
-### Rotate a whole directory tree
+### Rekey a whole directory tree
 
 ```bash
 # Rekey every .pqf file under a directory (recursively) to a new recipient
-pqfile rotate --old-key old_privkey.pem --new-key new_pubkey.pem --recursive backups/
+pqfile rekey -k old_privkey.pem -r new_pubkey.pem --recursive backups/
 ```
 
-A batch wrapper around `rekey`: walks the directory, rewrites each `.pqf` file in place, and prints a succeeded/failed/skipped-non-pqf summary. Inherits `rekey`'s own restrictions (v3/v5 input only, default chunk size only), so a file `rekey` can't handle is reported as a failure for that one file rather than aborting the whole batch - the command still exits non-zero if any file failed. Distinct from `archive --recursive`, which packs a tree into one `.pqfa` rather than rotating keys across many already-independent `.pqf` files.
+`rekey --recursive` (formerly `pqfile rotate`, kept as a hidden deprecated alias until 5.0): walks the directory, rewrites each `.pqf` file in place, and prints a succeeded/failed/skipped-non-pqf summary. Inherits `rekey`'s own restrictions (v3/v5 input only, default chunk size only), so a file `rekey` can't handle is reported as a failure for that one file rather than aborting the whole batch - the command still exits non-zero if any file failed. Distinct from `archive --recursive`, which packs a tree into one `.pqfa` rather than rotating keys across many already-independent `.pqf` files.
 
 ### Revoke
 
@@ -485,27 +485,47 @@ The key file is only overwritten after re-encryption succeeds; on error the orig
 pqfile inspect secret.txt.pqf
 ```
 
-For a single-recipient file (v2/v3):
+For a single-recipient file (v5 here; small files get a 16 KiB chunk):
 ```
-Magic:              PQFL
-Version:            0x03
-KEM variant:        768 (ML-KEM-768)
-Nonce:              3a7b...
-Original file size: 2048 bytes
+Format:              v5 (configurable chunk)
+Auth. header:        yes
+KEM:                 ML-KEM-768
+Chunk size:          16384 bytes
+Original size:       2048 bytes
+
+Checks
+Header validity:     OK
+Recipients:          single
+
+Raw header
+Magic:               PQFL
+Version (hex):       0x85
+KEM variant:         768
+Nonce:               86a4dd90deef0e7d00000000
 ```
 
 For a multi-recipient file (v4):
 ```
-Magic:              PQFL
-Version:            0x04 (multi-recipient)
-Recipients:         2
-  Recipient 0:      768 (ML-KEM-768)
-  Recipient 1:      1024 (ML-KEM-1024)
-Nonce:              8c2f...
-Original file size: 2048 bytes
+Format:              v4 (multi-recipient)
+Auth. header:        yes
+Recipients:          2
+Original size:       2048 bytes
+
+Checks
+Header validity:     OK
+Recipient anonymity: WARNING: none (re-encrypt with anonymous recipients to hide recipient key types)
+
+Raw header
+Magic:               PQFL
+Version (hex):       0x84
+Slot 0 KEM:          ML-KEM-768 (variant 768)
+Slot 1 KEM:          ML-KEM-1024 (variant 1024)
+Nonce:               c8a02acdab020e6800000000
 ```
 
-Files written by the current version set the authenticated-header bit (bit 7) on the version byte, so `inspect` shows `0x83` instead of `0x03`, and reports an extra `Auth. header: yes/no` line (`header_authenticated` in `--json` output). See [FORMAT.md section 4.4](docs/FORMAT.md) for what the bit authenticates. Stealth-mode files have no header and cannot be inspected.
+The same report (summary, health checks, raw header values) is what the GUI's Health Check tab shows. Lines marked `WARNING:` are worth acting on: no recipient anonymity, a distrusted algorithm, or (for passphrase files) Argon2id costs above the default decrypt ceiling. Passphrase (v10) files also list which second factor, if any, decryption needs (keyfile, FIDO2 token or WebAuthn PRF).
+
+Files written by the current version set the authenticated-header bit (bit 7) on the version byte, so `inspect` shows `0x85` instead of `0x05`, and reports `Auth. header: yes/no` (`header_authenticated` in `--json` output). `--json` output keeps the flat keys (`version`, `kem_variant`, `original_size`, ...) and adds a `fields` array with every line above as `{key, label, value, note, severity, group}`. See [FORMAT.md section 4.4](docs/FORMAT.md) for what the bit authenticates. Stealth-mode files have no header and cannot be inspected.
 
 ### Digital signatures
 
@@ -1019,7 +1039,7 @@ Offset   Length    Field
 53       ...       Chunked STREAM identical to v3, keyed by Argon2id output
 ```
 
-**Security note:** M_KIB, T_COST, and P_COST are attacker-controlled fields. Decryptors must cap these before deriving. `decrypt_stream_passphrase` enforces a default ceiling (64 MiB / t=3); `decrypt_stream_passphrase_with_limits` accepts caller-specified ceilings. Exceeding the ceiling returns `PqfileError::KdfLimitExceeded`. The CLI exposes `--max-kdf-mem` and `--max-kdf-time`.
+**Security note:** M_KIB, T_COST, and P_COST are attacker-controlled fields. Decryptors must cap these before deriving. `decrypt_stream_passphrase_with_factor` takes the ceiling as arguments (`pqfile::KDF_DEFAULT_M_KIB` / `KDF_DEFAULT_T_COST` give the default 64 MiB / t=3). Exceeding the ceiling returns `PqfileError::KdfLimitExceeded`. The CLI exposes `--max-kdf-mem` and `--max-kdf-time`.
 
 ### v11: time-locked (`tlock` cargo feature)
 

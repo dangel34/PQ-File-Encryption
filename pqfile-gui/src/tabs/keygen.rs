@@ -4,9 +4,11 @@ use crate::colors::{c_accent, c_card, c_chrome, c_green, c_red, c_subtext, c_sur
 use crate::colors::{c_overlay, c_text};
 use crate::types::{KeygenAlgorithm, OpStatus, Tab};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::widgets::{atomic_write, atomic_write_private};
+use crate::widgets::atomic_write_private;
 use crate::widgets::{card, section_label, show_status, tab_heading_help};
 use eframe::egui::{self, RichText, Vec2};
+#[cfg(not(target_arch = "wasm32"))]
+use pqfile::atomic_output::write_atomic;
 use pqfile::keygen;
 #[cfg(not(target_arch = "wasm32"))]
 use pqfile::keygen::keygen_hardware;
@@ -14,6 +16,39 @@ use pqfile::sign;
 #[cfg(not(target_arch = "wasm32"))]
 use pqfile::sign::sign_keygen_hardware_with_algorithm;
 use zeroize::Zeroize;
+
+/// Keygen tab state.
+pub(crate) struct KeygenState {
+    pub(crate) passphrase: zeroize::Zeroizing<String>,
+    pub(crate) passphrase_confirm: zeroize::Zeroizing<String>,
+    pub(crate) use_passphrase: bool,
+    pub(crate) algorithm: KeygenAlgorithm,
+    pub(crate) status: crate::types::OpStatus,
+    pub(crate) use_hardware: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) hardware_label: String,
+    pub(crate) use_expiry: bool,
+    pub(crate) expiry_date: String,
+    pub(crate) expiry_picker: jiff::civil::Date,
+}
+
+impl Default for KeygenState {
+    fn default() -> Self {
+        Self {
+            passphrase: Default::default(),
+            passphrase_confirm: Default::default(),
+            use_passphrase: false,
+            algorithm: KeygenAlgorithm::default(),
+            status: crate::types::OpStatus::None,
+            use_hardware: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            hardware_label: String::new(),
+            use_expiry: false,
+            expiry_date: String::new(),
+            expiry_picker: crate::types::today_date(),
+        }
+    }
+}
 
 impl PqfileApp {
     pub(crate) fn show_keygen(&mut self, ui: &mut egui::Ui, dark: bool) {
@@ -73,7 +108,7 @@ impl PqfileApp {
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.radio_value(
-                    &mut self.keygen_algorithm,
+                    &mut self.keygen.algorithm,
                     KeygenAlgorithm::MlKem512,
                     RichText::new("ML-KEM-512")
                         .size(13.0)
@@ -81,7 +116,7 @@ impl PqfileApp {
                 );
                 ui.add_space(8.0);
                 ui.radio_value(
-                    &mut self.keygen_algorithm,
+                    &mut self.keygen.algorithm,
                     KeygenAlgorithm::MlKem768,
                     RichText::new("ML-KEM-768")
                         .size(13.0)
@@ -89,7 +124,7 @@ impl PqfileApp {
                 );
                 ui.add_space(8.0);
                 ui.radio_value(
-                    &mut self.keygen_algorithm,
+                    &mut self.keygen.algorithm,
                     KeygenAlgorithm::MlKem1024,
                     RichText::new("ML-KEM-1024")
                         .size(13.0)
@@ -97,7 +132,7 @@ impl PqfileApp {
                 );
                 ui.add_space(8.0);
                 ui.radio_value(
-                    &mut self.keygen_algorithm,
+                    &mut self.keygen.algorithm,
                     KeygenAlgorithm::XWing,
                     RichText::new("X-Wing (ML-KEM-768 + X25519)")
                         .size(13.0)
@@ -105,7 +140,7 @@ impl PqfileApp {
                 );
                 ui.add_space(8.0);
                 ui.radio_value(
-                    &mut self.keygen_algorithm,
+                    &mut self.keygen.algorithm,
                     KeygenAlgorithm::HybridX25519MlKem768,
                     RichText::new("Hybrid X25519+ML-KEM-768")
                         .size(13.0)
@@ -113,7 +148,7 @@ impl PqfileApp {
                 );
                 ui.add_space(8.0);
                 ui.radio_value(
-                    &mut self.keygen_algorithm,
+                    &mut self.keygen.algorithm,
                     KeygenAlgorithm::MlDsa65,
                     RichText::new("ML-DSA-65 (signing)")
                         .size(13.0)
@@ -121,14 +156,14 @@ impl PqfileApp {
                 );
                 ui.add_space(8.0);
                 ui.radio_value(
-                    &mut self.keygen_algorithm,
+                    &mut self.keygen.algorithm,
                     KeygenAlgorithm::SlhDsa192f,
                     RichText::new("SLH-DSA-SHAKE-192f (signing)")
                         .size(13.0)
                         .color(c_subtext(dark)),
                 );
             });
-            let desc = match self.keygen_algorithm {
+            let desc = match self.keygen.algorithm {
                 KeygenAlgorithm::MlKem512 => "Post-quantum encryption key. 800-byte public key, 64-byte seed. NIST FIPS 203.",
                 KeygenAlgorithm::MlKem768 => "Post-quantum encryption key (recommended). 1184-byte public key. NIST FIPS 203.",
                 KeygenAlgorithm::MlKem1024 => "Post-quantum encryption key, highest security level. 1568-byte public key. NIST FIPS 203.",
@@ -148,12 +183,12 @@ impl PqfileApp {
             section_label(ui, "HARDWARE KEY (OPTIONAL)", dark);
             card(ui, c_card(dark), c_surface1(dark), |ui| {
                 ui.checkbox(
-                    &mut self.keygen_use_hardware,
+                    &mut self.keygen.use_hardware,
                     RichText::new("Store private key in OS credential store (hardware-backed)")
                         .size(13.0)
                         .color(c_subtext(dark)),
                 );
-                if self.keygen_use_hardware {
+                if self.keygen.use_hardware {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
@@ -166,12 +201,12 @@ impl PqfileApp {
                     );
                     ui.add_space(4.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.keygen_hardware_label)
+                        egui::TextEdit::singleline(&mut self.keygen.hardware_label)
                             .hint_text("Key label (e.g. my-pqfile-key)...")
                             .desired_width(f32::INFINITY),
                     );
                     // Disable passphrase when hardware is active.
-                    self.keygen_use_passphrase = false;
+                    self.keygen.use_passphrase = false;
                 }
             });
             ui.add_space(14.0);
@@ -179,9 +214,9 @@ impl PqfileApp {
 
         section_label(ui, "EXPIRY (OPTIONAL)", dark);
         card(ui, c_card(dark), c_surface1(dark), |ui| {
-            let prev_expiry = self.keygen_use_expiry;
+            let prev_expiry = self.keygen.use_expiry;
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.keygen_use_expiry, "");
+                ui.checkbox(&mut self.keygen.use_expiry, "");
                 ui.label(
                     RichText::new("Set expiry date")
                         .size(13.0)
@@ -189,23 +224,23 @@ impl PqfileApp {
                 );
             });
             // When toggle is first switched on, pre-fill from settings default.
-            if self.keygen_use_expiry
+            if self.keygen.use_expiry
                 && !prev_expiry
-                && self.keygen_expiry_date.is_empty()
+                && self.keygen.expiry_date.is_empty()
                 && self.settings.default_expiry_days > 0
             {
                 if let Some(date) =
                     crate::tabs::settings::days_from_now(self.settings.default_expiry_days)
                 {
-                    self.keygen_expiry_picker = crate::types::parse_expiry_date(&date);
+                    self.keygen.expiry_picker = crate::types::parse_expiry_date(&date);
                 }
             }
-            if self.keygen_use_expiry {
+            if self.keygen.use_expiry {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Expires:").size(13.0).color(c_subtext(dark)));
                     ui.add(
-                        egui_extras::DatePickerButton::new(&mut self.keygen_expiry_picker)
+                        egui_extras::DatePickerButton::new(&mut self.keygen.expiry_picker)
                             .id_salt("keygen_expiry"),
                     );
                     ui.label(
@@ -214,7 +249,7 @@ impl PqfileApp {
                             .color(c_subtext(dark)),
                     );
                 });
-                self.keygen_expiry_date = self.keygen_expiry_picker.to_string();
+                self.keygen.expiry_date = self.keygen.expiry_picker.to_string();
             }
         });
         ui.add_space(14.0);
@@ -230,10 +265,10 @@ impl PqfileApp {
         );
         ui.add_space(4.0);
         card(ui, c_card(dark), c_surface1(dark), |ui| {
-            let hw_active = self.keygen_use_hardware;
+            let hw_active = self.keygen.use_hardware;
             ui.add_enabled_ui(!hw_active, |ui| {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.keygen_use_passphrase, "");
+                    ui.checkbox(&mut self.keygen.use_passphrase, "");
                     ui.label(
                         RichText::new("Protect private key with a passphrase")
                             .size(13.0)
@@ -247,17 +282,17 @@ impl PqfileApp {
                         .size(12.0)
                         .color(c_subtext(dark)),
                 );
-            } else if self.keygen_use_passphrase {
+            } else if self.keygen.use_passphrase {
                 ui.add_space(6.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut *self.keygen_passphrase)
+                    egui::TextEdit::singleline(&mut *self.keygen.passphrase)
                         .hint_text("Enter passphrase…")
                         .password(true)
                         .desired_width(f32::INFINITY),
                 );
                 // Passphrase strength meter
-                if !self.keygen_passphrase.is_empty() {
-                    let score = keygen::passphrase_strength(&self.keygen_passphrase);
+                if !self.keygen.passphrase.is_empty() {
+                    let score = keygen::passphrase_strength(&self.keygen.passphrase);
                     let (label, color) = if score <= 2 {
                         ("Weak", c_red(dark))
                     } else if score <= 4 {
@@ -290,7 +325,7 @@ impl PqfileApp {
                 }
                 ui.add_space(4.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut *self.keygen_passphrase_confirm)
+                    egui::TextEdit::singleline(&mut *self.keygen.passphrase_confirm)
                         .hint_text("Confirm passphrase…")
                         .password(true)
                         .desired_width(f32::INFINITY),
@@ -343,11 +378,11 @@ impl PqfileApp {
             }
         });
 
-        show_status(ui, &self.keygen_status, dark);
+        show_status(ui, &self.keygen.status, dark);
 
         // "Show QR" button after a successful native keygen (public key file exists).
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(&self.keygen_status, crate::types::OpStatus::Ok(_))
+        if matches!(&self.keygen.status, crate::types::OpStatus::Ok(_))
             && !self.settings.output_dir.is_empty()
         {
             let pub_path = std::path::Path::new(&self.settings.output_dir).join("pubkey.pem");
@@ -382,16 +417,16 @@ impl PqfileApp {
     pub(crate) fn handle_ssh_import(&mut self, ctx: &egui::Context) {
         let _ = ctx;
         if self.settings.output_dir.trim().is_empty() {
-            self.keygen_status =
+            self.keygen.status =
                 OpStatus::Err("Set a default output directory in Settings first.".to_owned());
             return;
         }
         let out_dir = std::path::Path::new(&self.settings.output_dir).to_owned();
         let force = !self.settings.confirm_overwrite;
-        let passphrase: Option<zeroize::Zeroizing<String>> = if self.keygen_use_passphrase {
-            let pp = zeroize::Zeroizing::new((*self.keygen_passphrase).clone());
+        let passphrase: Option<zeroize::Zeroizing<String>> = if self.keygen.use_passphrase {
+            let pp = zeroize::Zeroizing::new((*self.keygen.passphrase).clone());
             if pp.is_empty() {
-                self.keygen_status =
+                self.keygen.status =
                     OpStatus::Err("Enter a passphrase or uncheck the option.".to_owned());
                 return;
             }
@@ -413,11 +448,17 @@ impl PqfileApp {
         let source = match std::fs::read_to_string(&path) {
             Ok(s) => zeroize::Zeroizing::new(s),
             Err(e) => {
-                self.keygen_status = OpStatus::Err(format!("Could not read file: {e}"));
+                self.keygen.status = OpStatus::Err(format!("Could not read file: {e}"));
                 return;
             }
         };
         let is_age = pqfile::age::is_age_identity(&source);
+        if !is_age && self.pq_only_active() {
+            self.keygen.status = OpStatus::Err(crate::pq_policy::refusal(
+                crate::pq_policy::SSH_IMPORT_REASON,
+            ));
+            return;
+        }
         let pp = passphrase.as_deref().map(String::as_str);
         let imported = if is_age {
             pqfile::age::import_identity(&source, pp)
@@ -425,13 +466,15 @@ impl PqfileApp {
             pqfile::keygen::import_key_from_ssh(&source, pp)
                 .map(|(pub_pem, priv_pem)| (pub_pem, zeroize::Zeroizing::new(priv_pem)))
         };
+        self.zeroize_keygen_passphrase();
 
         match imported {
             Ok((pub_pem, priv_pem)) => {
                 // Apply expiry comment if set.
                 let expiry = self
-                    .keygen_use_expiry
-                    .then(|| self.keygen_expiry_date.trim().to_owned())
+                    .keygen
+                    .use_expiry
+                    .then(|| self.keygen.expiry_date.trim().to_owned())
                     .filter(|s| !s.is_empty());
                 let (pub_pem, priv_pem) = if let Some(ref date) = expiry {
                     (
@@ -446,7 +489,7 @@ impl PqfileApp {
                 let pub_path = out_dir.join("pubkey.pem");
                 let priv_path = out_dir.join("privkey.pem");
                 if !force && (pub_path.exists() || priv_path.exists()) {
-                    self.keygen_status = OpStatus::Err(
+                    self.keygen.status = OpStatus::Err(
                         "Key files already exist. Disable overwrite protection or move them first."
                             .to_owned(),
                     );
@@ -454,15 +497,15 @@ impl PqfileApp {
                 }
 
                 let fp = pqfile::keygen::fingerprint_pem(&pub_pem);
-                if let Err(e) = atomic_write(&pub_path, pub_pem.as_bytes())
+                if let Err(e) = write_atomic(&pub_path, pub_pem.as_bytes())
                     .and_then(|_| atomic_write_private(&priv_path, priv_pem.as_bytes()))
                 {
-                    self.keygen_status = OpStatus::Err(e.to_string());
+                    self.keygen.status = OpStatus::Err(e.to_string());
                 } else {
                     let expiry_note = expiry
                         .map(|d| format!("\nExpires: {d}"))
                         .unwrap_or_default();
-                    self.keygen_status = OpStatus::Ok(if is_age {
+                    self.keygen.status = OpStatus::Ok(if is_age {
                         let age_recipient =
                             pqfile::age::pem_to_recipient(&pub_pem).unwrap_or_default();
                         format!(
@@ -483,53 +526,55 @@ impl PqfileApp {
                 }
             }
             Err(e) => {
-                self.keygen_status = OpStatus::Err(e.to_string());
+                self.keygen.status = OpStatus::Err(e.to_string());
             }
         }
     }
 
     pub(crate) fn handle_keygen(&mut self) {
-        if self.keygen_algorithm.is_signing() {
+        if self.keygen.algorithm.is_signing() {
             self.handle_sign_keygen();
             return;
         }
 
-        let passphrase: Option<&str> = if self.keygen_use_passphrase {
-            if self.keygen_passphrase.is_empty() {
-                self.keygen_status =
+        let passphrase: Option<zeroize::Zeroizing<String>> = if self.keygen.use_passphrase {
+            if self.keygen.passphrase.is_empty() {
+                self.keygen.status =
                     OpStatus::Err("Enter a passphrase or uncheck the option.".to_owned());
                 return;
             }
-            if self.keygen_passphrase != self.keygen_passphrase_confirm {
-                self.keygen_status = OpStatus::Err("Passphrases do not match.".to_owned());
+            if self.keygen.passphrase != self.keygen.passphrase_confirm {
+                self.keygen.status = OpStatus::Err("Passphrases do not match.".to_owned());
                 return;
             }
-            Some(self.keygen_passphrase.as_str())
+            Some(self.keygen.passphrase.clone())
         } else {
             None
         };
+        let passphrase_owned = passphrase;
+        let passphrase = passphrase_owned.as_deref().map(String::as_str);
 
-        let level = self.keygen_algorithm.level();
-        let hybrid = self.keygen_algorithm.hybrid();
+        let level = self.keygen.algorithm.level();
+        let hybrid = self.keygen.algorithm.hybrid();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.settings.output_dir.trim().is_empty() {
-                self.keygen_status =
+                self.keygen.status =
                     OpStatus::Err("Set a default output directory in Settings first.".to_owned());
                 return;
             }
             let dir = std::path::Path::new(&self.settings.output_dir);
             let force = !self.settings.confirm_overwrite;
 
-            if self.keygen_use_hardware {
-                let label = self.keygen_hardware_label.trim().to_owned();
+            if self.keygen.use_hardware {
+                let label = self.keygen.hardware_label.trim().to_owned();
                 if label.is_empty() {
-                    self.keygen_status =
+                    self.keygen.status =
                         OpStatus::Err("Enter a label for the hardware key.".to_owned());
                     return;
                 }
-                self.keygen_status = match keygen_hardware(dir, force, level, hybrid, &label) {
+                self.keygen.status = match keygen_hardware(dir, force, level, hybrid, &label) {
                     Ok(fp) => OpStatus::Ok(format!(
                         "Hardware-backed keys saved to {}\n\
                              Seed stored in OS credential store.\nFingerprint: {fp}",
@@ -538,12 +583,13 @@ impl PqfileApp {
                     Err(e) => OpStatus::Err(e.to_string()),
                 };
             } else {
-                self.keygen_status = match keygen::keygen(dir, force, level, passphrase, hybrid) {
+                self.keygen.status = match keygen::keygen(dir, force, level, passphrase, hybrid) {
                     Ok(fp) => {
                         // Prepend expiry comment to both PEM files if requested.
                         let expiry = self
-                            .keygen_use_expiry
-                            .then(|| self.keygen_expiry_date.trim().to_owned())
+                            .keygen
+                            .use_expiry
+                            .then(|| self.keygen.expiry_date.trim().to_owned())
                             .filter(|s| !s.is_empty());
                         if let Some(ref date) = expiry {
                             for (name, is_private) in [("pubkey.pem", false), ("privkey.pem", true)]
@@ -559,7 +605,7 @@ impl PqfileApp {
                                     let _ = if is_private {
                                         atomic_write_private(&p, bytes.as_bytes())
                                     } else {
-                                        atomic_write(&p, bytes.as_bytes())
+                                        write_atomic(&p, bytes.as_bytes())
                                     };
                                 }
                             }
@@ -589,8 +635,9 @@ impl PqfileApp {
                     let priv_pem = zeroize::Zeroizing::new(priv_pem);
                     let fp = keygen::fingerprint_pem(&pub_pem);
                     let expiry = self
-                        .keygen_use_expiry
-                        .then(|| self.keygen_expiry_date.trim().to_owned())
+                        .keygen
+                        .use_expiry
+                        .then(|| self.keygen.expiry_date.trim().to_owned())
                         .filter(|s| !s.is_empty());
                     let (pub_pem, priv_pem) = if let Some(ref date) = expiry {
                         (
@@ -605,29 +652,38 @@ impl PqfileApp {
                     let expiry_note = expiry
                         .map(|d| format!("\nExpires: {d}"))
                         .unwrap_or_default();
-                    self.keygen_status = OpStatus::Ok(format!(
+                    self.keygen.status = OpStatus::Ok(format!(
                         "pubkey.pem and privkey.pem downloaded.\nFingerprint: {fp}{expiry_note}"
                     ));
                 }
-                Err(e) => self.keygen_status = OpStatus::Err(e.to_string()),
+                Err(e) => self.keygen.status = OpStatus::Err(e.to_string()),
             }
         }
+        self.zeroize_keygen_passphrase();
+    }
+
+    /// Wipes the Keygen tab's passphrase fields once a key generation or
+    /// import has used them, whatever the outcome.
+    fn zeroize_keygen_passphrase(&mut self) {
+        self.keygen.passphrase.zeroize();
+        self.keygen.passphrase_confirm.zeroize();
     }
 
     pub(crate) fn handle_sign_keygen(&mut self) {
         let sig_alg = self
-            .keygen_algorithm
+            .keygen
+            .algorithm
             .sig_algorithm()
             .unwrap_or(pqfile::sign::SigAlgorithm::MlDsa65);
-        let passphrase: Option<zeroize::Zeroizing<String>> = if self.keygen_use_passphrase {
-            let pp = zeroize::Zeroizing::new((*self.keygen_passphrase).clone());
-            let pc = zeroize::Zeroizing::new((*self.keygen_passphrase_confirm).clone());
+        let passphrase: Option<zeroize::Zeroizing<String>> = if self.keygen.use_passphrase {
+            let pp = zeroize::Zeroizing::new((*self.keygen.passphrase).clone());
+            let pc = zeroize::Zeroizing::new((*self.keygen.passphrase_confirm).clone());
             if *pp != *pc {
-                self.keygen_status = OpStatus::Err("Passphrases do not match.".to_owned());
+                self.keygen.status = OpStatus::Err("Passphrases do not match.".to_owned());
                 return;
             }
             if pp.is_empty() {
-                self.keygen_status =
+                self.keygen.status =
                     OpStatus::Err("Enter a passphrase or uncheck the option.".to_owned());
                 return;
             }
@@ -639,21 +695,21 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.settings.output_dir.trim().is_empty() {
-                self.keygen_status =
+                self.keygen.status =
                     OpStatus::Err("Set a default output directory in Settings first.".to_owned());
                 return;
             }
             let dir = std::path::Path::new(&self.settings.output_dir);
             let force = !self.settings.confirm_overwrite;
 
-            if self.keygen_use_hardware {
-                let label = self.keygen_hardware_label.trim().to_owned();
+            if self.keygen.use_hardware {
+                let label = self.keygen.hardware_label.trim().to_owned();
                 if label.is_empty() {
-                    self.keygen_status =
+                    self.keygen.status =
                         OpStatus::Err("Enter a label for the hardware signing key.".to_owned());
                     return;
                 }
-                self.keygen_status =
+                self.keygen.status =
                     match sign_keygen_hardware_with_algorithm(dir, force, &label, sig_alg) {
                         Ok(r) => OpStatus::Ok(format!(
                             "Hardware-backed signing keys saved to {}\n\
@@ -664,21 +720,17 @@ impl PqfileApp {
                         Err(e) => OpStatus::Err(e.to_string()),
                     };
             } else {
-                self.keygen_status = match sign::sign_keygen_with_algorithm(
+                self.keygen.status = match sign::sign_keygen_with_algorithm(
                     dir,
                     force,
                     passphrase.as_deref().map(String::as_str),
                     sig_alg,
                 ) {
-                    Ok(r) => {
-                        self.keygen_passphrase.zeroize();
-                        self.keygen_passphrase_confirm.zeroize();
-                        OpStatus::Ok(format!(
-                            "Signing keys saved to {}\nFingerprint: {}",
-                            dir.display(),
-                            r.vk_fingerprint,
-                        ))
-                    }
+                    Ok(r) => OpStatus::Ok(format!(
+                        "Signing keys saved to {}\nFingerprint: {}",
+                        dir.display(),
+                        r.vk_fingerprint,
+                    )),
                     Err(e) => OpStatus::Err(e.to_string()),
                 };
             }
@@ -694,15 +746,14 @@ impl PqfileApp {
                 Ok(r) => {
                     download_bytes("sign_pubkey.pem", r.vk_pem.as_bytes());
                     download_bytes("sign_privkey.pem", r.sk_pem.as_bytes());
-                    self.keygen_passphrase.zeroize();
-                    self.keygen_passphrase_confirm.zeroize();
-                    self.keygen_status = OpStatus::Ok(format!(
+                    self.keygen.status = OpStatus::Ok(format!(
                         "sign_pubkey.pem and sign_privkey.pem downloaded.\nFingerprint: {}",
                         r.vk_fingerprint,
                     ));
                 }
-                Err(e) => self.keygen_status = OpStatus::Err(e.to_string()),
+                Err(e) => self.keygen.status = OpStatus::Err(e.to_string()),
             }
         }
+        self.zeroize_keygen_passphrase();
     }
 }

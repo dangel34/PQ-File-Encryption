@@ -79,14 +79,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      # No cache-key: see the cache-poisoning note below.
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
           targets: ${{ matrix.target }}
-
-      - name: Install system dependencies (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        uses: $/.github/actions/install-linux-deps
+          linux-gui-deps: ${{ matrix.os == 'ubuntu-latest' }}
 
       # No Cargo cache here, deliberately: restoring a poisonable cache into a
       # release build would let a poisoned entry flow into the shipped,
@@ -340,10 +337,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
           targets: wasm32-unknown-unknown
+          apt-packages: binaryen brotli
 
       # Exact trunk version, not `latest`: this builds the WASM bundle that is
       # then SLSA-attested and cosign-signed, so the tool must not change
@@ -351,9 +348,6 @@ jobs:
       - uses: jetli/trunk-action@1346cc09eace4beb84e403e199a471346d4684c9 # v0.5.1
         with:
           version: v0.22.2
-
-      - name: Install binaryen (wasm-opt) and brotli
-        run: sudo apt-get install -y binaryen brotli
 
       # No Cargo cache here, deliberately: see the build job's note on
       # cache poisoning in release builds.
@@ -399,9 +393,7 @@ jobs:
       # SBOMs are generated before checksums.txt so they are covered by the
       # checksum file, its cosign signature and the SLSA attestation below,
       # like every other release asset.
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
-        with:
-          toolchain: stable
+      - uses: $/.github/actions/setup-rust
 
       - name: Install cargo-cyclonedx
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1

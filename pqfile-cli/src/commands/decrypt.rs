@@ -10,8 +10,8 @@ use pqfile::seek_decrypt::SeekableDecryptor;
 
 use crate::config::load_config;
 use crate::io_util::{
-    derive_fido2_secret, emit_json_ok, open_reader, peek_original_size, read_keyfile,
-    resolve_decrypt_out_path, CliOutput, PARALLEL_BATCH_SIZE,
+    emit_json_ok, open_reader, peek_original_size, resolve_decrypt_out_path, CliOutput,
+    LoadedFactor, PARALLEL_BATCH_SIZE,
 };
 use crate::json_util::{json_object, kv_raw, kv_str};
 use crate::prompts::{maybe_prompt_passphrase, prompt_passphrase};
@@ -132,35 +132,15 @@ pub(crate) fn run_decrypt(
     let mut key_fingerprint = String::from("passphrase");
     if passphrase_v10 {
         let pp = prompt_passphrase("Enter passphrase: ")?;
-        if let Some(ref kf_path) = keyfile {
-            let kf = read_keyfile(kf_path)?;
-            decrypt::decrypt_stream_passphrase_keyfile_with_limits(
-                pp.as_str(),
-                &kf,
-                max_kdf_mem,
-                max_kdf_time,
-                &mut *reader,
-                &mut writer,
-            )?;
-        } else if let Some(ref fido2_path) = fido2 {
-            let hmac_secret = derive_fido2_secret(fido2_path)?;
-            decrypt::decrypt_stream_passphrase_fido2_with_limits(
-                pp.as_str(),
-                &hmac_secret,
-                max_kdf_mem,
-                max_kdf_time,
-                &mut *reader,
-                &mut writer,
-            )?;
-        } else {
-            decrypt::decrypt_stream_passphrase_with_limits(
-                pp.as_str(),
-                max_kdf_mem,
-                max_kdf_time,
-                &mut *reader,
-                &mut writer,
-            )?;
-        }
+        let factor = LoadedFactor::load(keyfile.as_deref(), fido2.as_deref())?;
+        decrypt::decrypt_stream_passphrase_with_factor(
+            pp.as_str(),
+            factor.as_factor(),
+            max_kdf_mem,
+            max_kdf_time,
+            &mut *reader,
+            &mut writer,
+        )?;
     } else {
         let key_path = resolve_key_path(key, no_config)?;
         let privkey_pem = crate::io_util::read_secret_pem(&key_path)?;
@@ -182,8 +162,7 @@ pub(crate) fn run_decrypt(
             key_fingerprint = pqfile::keygen::fingerprint_pem(&privkey_pem);
         }
     }
-    let mut writer = writer.into_inner();
-    writer.commit()?;
+    writer.into_inner().commit()?;
     #[cfg(feature = "audit")]
     log_decrypt_event(
         &audit_log,
@@ -443,8 +422,7 @@ fn run_decrypt_tlock(
             peek_original_size(input),
         );
         pqfile::tlock::decrypt_stream_tlock(relay_url, reader, &mut writer)?;
-        let mut writer = writer.into_inner();
-        writer.commit()?;
+        writer.into_inner().commit()?;
         emit_json_ok(json, to_stdout, out_path)?;
         Ok(())
     }
@@ -544,35 +522,15 @@ pub(crate) fn run_check(
 
     if passphrase_v10 {
         let pp = prompt_passphrase("Enter passphrase: ")?;
-        if let Some(ref kf_path) = keyfile {
-            let kf = read_keyfile(kf_path)?;
-            decrypt::decrypt_stream_passphrase_keyfile_with_limits(
-                pp.as_str(),
-                &kf,
-                max_kdf_mem,
-                max_kdf_time,
-                &mut *reader,
-                &mut sink,
-            )?;
-        } else if let Some(ref fido2_path) = fido2 {
-            let hmac_secret = derive_fido2_secret(fido2_path)?;
-            decrypt::decrypt_stream_passphrase_fido2_with_limits(
-                pp.as_str(),
-                &hmac_secret,
-                max_kdf_mem,
-                max_kdf_time,
-                &mut *reader,
-                &mut sink,
-            )?;
-        } else {
-            decrypt::decrypt_stream_passphrase_with_limits(
-                pp.as_str(),
-                max_kdf_mem,
-                max_kdf_time,
-                &mut *reader,
-                &mut sink,
-            )?;
-        }
+        let factor = LoadedFactor::load(keyfile.as_deref(), fido2.as_deref())?;
+        decrypt::decrypt_stream_passphrase_with_factor(
+            pp.as_str(),
+            factor.as_factor(),
+            max_kdf_mem,
+            max_kdf_time,
+            &mut *reader,
+            &mut sink,
+        )?;
     } else {
         let key_path = resolve_key_path(key, no_config)?;
         let privkey_pem = crate::io_util::read_secret_pem(&key_path)?;

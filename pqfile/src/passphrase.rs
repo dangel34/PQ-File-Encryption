@@ -339,6 +339,29 @@ pub fn decrypt_identity_seed(
     decrypt_fixed_secret_no_legacy(body, passphrase, ENCRYPTED_IDENTITY_BODY_LEN)
 }
 
+/// Test-only: encrypts `secret` the way pqfile < 4.0 did (Argon2id p=1), to
+/// build legacy-format key PEMs for tests outside this module.
+#[cfg(test)]
+pub(crate) fn encrypt_secret_legacy_for_tests(secret: &[u8], passphrase: &str) -> Vec<u8> {
+    let mut salt = [0u8; SALT_LEN];
+    getrandom::fill(&mut salt).unwrap();
+    let key = derive_key_with_pcost(passphrase, &salt, ARGON2_P_COST_LEGACY).unwrap();
+    let cipher = Aes256Gcm::new(key.as_ref().try_into().expect("32-byte key"));
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce_bytes).unwrap();
+    let ct = cipher
+        .encrypt(
+            nonce_bytes.as_slice().try_into().expect("12-byte nonce"),
+            secret,
+        )
+        .unwrap();
+    let mut out = Vec::new();
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    out
+}
+
 fn derive_key(passphrase: &str, salt: &[u8]) -> Result<LockedSecret<32>, PqfileError> {
     derive_key_with_pcost(passphrase, salt, ARGON2_P_COST)
 }

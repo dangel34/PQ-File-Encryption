@@ -1,4 +1,4 @@
-//! `revoke`, `rekey`, `rotate`, `add-recipient`, `repassphrase`: commands
+//! `revoke`, `rekey` (and its deprecated `rotate` alias), `add-recipient`, `repassphrase`: commands
 //! that operate on an existing key or rewrite a `.pqf` file's header without
 //! touching the payload ciphertext.
 
@@ -9,7 +9,7 @@ use pqfile::error::PqfileError;
 use pqfile::{add_recipient, rekey, repassphrase, revoke};
 
 use crate::io_util::{
-    emit_json_ok, open_reader, resolve_in_place_out_path, AtomicOutput, CliOutput,
+    emit_json_ok, open_reader, resolve_in_place_out_path, AtomicFileWriter, CliOutput,
 };
 use crate::json_util::{json_object, kv_raw, kv_str};
 use crate::prompts::{maybe_prompt_passphrase, prompt_new_passphrase, prompt_passphrase};
@@ -44,8 +44,19 @@ pub(crate) fn run_rekey(
     input: String,
     output: Option<String>,
     force: bool,
+    recursive: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
+    if recursive {
+        // clap rejects -o with --recursive; every file is rewritten in place.
+        return run_rekey_recursive(key, recipient, input, json);
+    }
+    let dir_hint = Path::new(&input);
+    if input != "-" && dir_hint.is_dir() {
+        return Err(PqfileError::Io(io::Error::other(format!(
+            "'{input}' is a directory; pass --recursive to rekey every .pqf file under it"
+        ))));
+    }
     let privkey_pem = crate::io_util::read_secret_pem(&key)?;
     let pp = maybe_prompt_passphrase(&privkey_pem, "Enter passphrase for private key: ")?;
     let pp_str = pp.as_deref().map(|z| z.as_str());
@@ -63,11 +74,9 @@ pub(crate) fn run_rekey(
     Ok(())
 }
 
-/// Batch-rekeys every `.pqf` file under a directory tree to a new recipient,
-/// each rewritten in place via the existing zero-copy `rekey::rekey_stream`.
-/// Distinct from `archive --recursive` (which packs a tree into one
-/// `.pqfa`); this rotates keys across many already-independent `.pqf` files.
-/// No new crypto, no format change - a thin batch wrapper around `rekey`.
+/// Deprecated `rotate` subcommand: prints a one-line notice to stderr, then
+/// runs exactly the `rekey --recursive` code path. Kept (hidden) for 4.x
+/// script compatibility; removed in 5.0.
 pub(crate) fn run_rotate(
     old_key: PathBuf,
     new_recipient: PathBuf,
@@ -75,12 +84,29 @@ pub(crate) fn run_rotate(
     recursive: bool,
     json: bool,
 ) -> Result<(), PqfileError> {
+    eprintln!(
+        "warning: `pqfile rotate` is deprecated, use `pqfile rekey --recursive`, removed in 5.0"
+    );
     if !recursive {
         return Err(PqfileError::Io(io::Error::other(
             "rotate requires --recursive (rewrites every .pqf file under the directory); \
              use `pqfile rekey` to rotate a single file",
         )));
     }
+    run_rekey_recursive(old_key, new_recipient, input, json)
+}
+
+/// `rekey --recursive`: batch-rekeys every `.pqf` file under a directory
+/// tree to a new recipient, each rewritten in place via the existing
+/// zero-copy `rekey::rekey_stream`. Distinct from `archive --recursive`
+/// (which packs a tree into one archive); this rotates keys across many
+/// already-independent `.pqf` files. No new crypto, no format change.
+fn run_rekey_recursive(
+    old_key: PathBuf,
+    new_recipient: PathBuf,
+    input: String,
+    json: bool,
+) -> Result<(), PqfileError> {
     let dir = PathBuf::from(&input);
     if !dir.is_dir() {
         return Err(PqfileError::Io(io::Error::other(format!(
@@ -106,7 +132,7 @@ pub(crate) fn run_rotate(
 
     for file_path in &pqf_files {
         let path_str = file_path.to_string_lossy();
-        match rotate_one_file(&privkey_pem, &pubkey_pem, file_path, pp_str) {
+        match rekey_one_file_in_place(&privkey_pem, &pubkey_pem, file_path, pp_str) {
             Ok(()) => {
                 succeeded += 1;
                 if json {
@@ -143,7 +169,7 @@ pub(crate) fn run_rotate(
         println!("[{}]", json_entries.join(","));
     } else {
         eprintln!(
-            "rotate: {succeeded} succeeded, {failed} failed, {} skipped (non-.pqf)",
+            "rekey: {succeeded} succeeded, {failed} failed, {} skipped (non-.pqf)",
             skipped.len()
         );
     }
@@ -152,7 +178,7 @@ pub(crate) fn run_rotate(
         Ok(())
     } else {
         Err(PqfileError::Io(io::Error::other(format!(
-            "{failed} of {} .pqf file(s) failed to rotate",
+            "{failed} of {} .pqf file(s) failed to rekey",
             pqf_files.len()
         ))))
     }
@@ -161,16 +187,16 @@ pub(crate) fn run_rotate(
 /// Rekeys one `.pqf` file to the new recipient in place: writes to a
 /// temporary file next to it, then atomically renames over the original.
 /// Mirrors what the single-file `rekey` command does, minus the `-o`/stdout
-/// option - a batch rotate over many files has nowhere else sensible to put
+/// option - a batch rekey over many files has nowhere else sensible to put
 /// each output.
-fn rotate_one_file(
+fn rekey_one_file_in_place(
     old_privkey_pem: &str,
     new_pubkey_pem: &str,
     file_path: &Path,
     passphrase: Option<&str>,
 ) -> Result<(), PqfileError> {
     let mut reader = io::BufReader::new(std::fs::File::open(file_path)?);
-    let mut writer = AtomicOutput::new(file_path)?;
+    let mut writer = AtomicFileWriter::new(file_path)?;
     rekey::rekey_stream(
         old_privkey_pem,
         new_pubkey_pem,
@@ -185,7 +211,7 @@ fn rotate_one_file(
 /// Recursively collects every regular file under `dir` (skipping symlinks,
 /// which `read_dir`'s file type reports as neither a file nor a directory -
 /// matching `encrypt --recursive`'s own `collect_files`), sorted for
-/// determinism. `rotate` splits the result into `.pqf` and non-`.pqf`;
+/// determinism. `rekey --recursive` splits the result into `.pqf` and non-`.pqf`;
 /// `migrate` sniffs each file for age.
 pub(crate) fn collect_all_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), PqfileError> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;

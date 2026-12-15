@@ -3,7 +3,8 @@ use crate::colors::{
     c_accent, c_card, c_chrome, c_green, c_overlay, c_red, c_subtext, c_surface0, c_surface1,
     c_text,
 };
-use crate::types::{DecryptMode, DecryptSubTab, OpStatus, SecondFactorMode, Tab};
+use crate::tabs::second_factor::SecondFactorInputs;
+use crate::types::{DecryptMode, DecryptSubTab, OpStatus, Tab};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::widgets::pick_folder_pqf;
 use crate::widgets::{
@@ -21,8 +22,7 @@ use zeroize::Zeroizing;
 
 /// What to decrypt each file with, resolved once per batch: either a private
 /// key, or a v10 passphrase with an optional second factor. Mirrors
-/// `tabs::encrypt::EncryptTarget` - see its docs for why FIDO2 carries a path
-/// and PIN rather than an already-derived secret.
+/// `tabs::encrypt::EncryptTarget`.
 enum DecryptTarget {
     PrivateKey {
         priv_pem: Zeroizing<String>,
@@ -30,17 +30,7 @@ enum DecryptTarget {
     },
     Passphrase {
         passphrase: Zeroizing<String>,
-        keyfile: Option<Vec<u8>>,
-        #[cfg_attr(
-            not(all(not(target_arch = "wasm32"), feature = "fido2")),
-            allow(dead_code)
-        )]
-        fido2: Option<(PathBuf, Option<Zeroizing<String>>)>,
-        // Browser-native equivalent of `fido2`, resolved asynchronously (a
-        // passkey prompt) - see `handle_decrypt_batch`'s wasm branch and
-        // `poll_decrypt_webauthn`.
-        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-        webauthn: Option<crate::webauthn::Enrollment>,
+        factors: SecondFactorInputs,
     },
 }
 
@@ -53,14 +43,14 @@ enum ResolvedDecryptTarget {
     },
     Passphrase {
         passphrase: Zeroizing<String>,
-        keyfile: Option<Vec<u8>>,
+        keyfile: Option<Zeroizing<Vec<u8>>>,
         fido2_secret: Option<Zeroizing<[u8; 32]>>,
         webauthn_secret: Option<Zeroizing<[u8; 32]>>,
     },
 }
 
-/// Never called with `webauthn: Some(_)` - see `resolve_encrypt_target`'s
-/// docs for why.
+/// Never called with a WebAuthn enrollment present - see
+/// `resolve_encrypt_target`'s docs for why.
 fn resolve_decrypt_target(target: DecryptTarget) -> Result<ResolvedDecryptTarget, String> {
     match target {
         DecryptTarget::PrivateKey {
@@ -72,21 +62,9 @@ fn resolve_decrypt_target(target: DecryptTarget) -> Result<ResolvedDecryptTarget
         }),
         DecryptTarget::Passphrase {
             passphrase,
-            keyfile,
-            fido2,
-            webauthn,
+            factors,
         } => {
-            debug_assert!(
-                webauthn.is_none(),
-                "webauthn second factor must be resolved asynchronously before resolve_decrypt_target"
-            );
-            let fido2_secret = match fido2 {
-                None => None,
-                Some((path, pin)) => Some(crate::tabs::encrypt::derive_fido2_secret(
-                    &path,
-                    pin.as_deref().map(String::as_str),
-                )?),
-            };
+            let (keyfile, fido2_secret) = factors.resolve()?;
             Ok(ResolvedDecryptTarget::Passphrase {
                 passphrase,
                 keyfile,
@@ -180,20 +158,23 @@ fn decrypt_entry(
         } => {
             let mut cursor = Cursor::new(data);
             let mut out = Vec::new();
-            let result = if let Some(kf) = keyfile {
-                decrypt::decrypt_stream_passphrase_keyfile(passphrase, kf, &mut cursor, &mut out)
+            let factor = if let Some(kf) = keyfile {
+                pqfile::SecondFactor::Keyfile(kf)
             } else if let Some(hs) = fido2_secret {
-                decrypt::decrypt_stream_passphrase_fido2(passphrase, hs, &mut cursor, &mut out)
+                pqfile::SecondFactor::Fido2(hs)
             } else if let Some(p) = webauthn_secret {
-                decrypt::decrypt_stream_passphrase_webauthn_prf(
-                    passphrase,
-                    p,
-                    &mut cursor,
-                    &mut out,
-                )
+                pqfile::SecondFactor::WebauthnPrf(p)
             } else {
-                decrypt::decrypt_stream_passphrase(passphrase, &mut cursor, &mut out)
+                pqfile::SecondFactor::None
             };
+            let result = decrypt::decrypt_stream_passphrase_with_factor(
+                passphrase,
+                factor,
+                pqfile::KDF_DEFAULT_M_KIB,
+                pqfile::KDF_DEFAULT_T_COST,
+                &mut cursor,
+                &mut out,
+            );
             result.map(|_| out)
         }
     };
@@ -241,28 +222,81 @@ fn append_audit_warning(status: OpStatus, warning: Option<String>) -> OpStatus {
     }
 }
 
+/// Decrypt tab state, including its Rekey and Add Recipient sub-sections.
+#[derive(Default)]
+pub(crate) struct DecryptState {
+    pub(crate) sub_tab: DecryptSubTab,
+    pub(crate) privkey: crate::types::FileInput,
+    pub(crate) files: Vec<crate::types::MultiFileEntry>,
+    pub(crate) batch_pending: crate::types::BatchPending,
+    /// Passphrase unlocking `privkey` itself, when that key is passphrase-encrypted.
+    /// Unrelated to `v10_passphrase` below (v10 has no key pair at all).
+    pub(crate) passphrase: zeroize::Zeroizing<String>,
+    /// A private key, or a v10 passphrase-only file with no key pair.
+    pub(crate) mode: DecryptMode,
+    pub(crate) v10_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) factor: crate::tabs::second_factor::SecondFactorState,
+    /// Outstanding async PRF derivation for an in-progress decrypt batch, the
+    /// decrypt-side analogue of `EncryptState::webauthn_derive_pending`.
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+    pub(crate) webauthn_derive_pending: Option<crate::types::WebAuthnPending<Zeroizing<[u8; 32]>>>,
+    /// Passphrase to resume decrypting with once `webauthn_derive_pending`
+    /// resolves (the field itself is zeroized as soon as the batch starts).
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+    pub(crate) webauthn_resume: Option<zeroize::Zeroizing<String>>,
+    /// File(s) were written with Encrypt tab's Stealth mode (no magic bytes to auto-detect).
+    pub(crate) stealth: bool,
+    pub(crate) status: crate::types::OpStatus,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) batch_job: Option<crate::types::BatchJobHandle>,
+    pub(crate) batch_summary: Option<crate::types::OpStatus>,
+    pub(crate) rekey: ReencapState,
+    pub(crate) add_recipient: ReencapState,
+}
+
+/// Shared shape of the Rekey and Add Recipient sub-sections: both recover a
+/// file's session key with an existing private key and re-encapsulate it for
+/// a new recipient public key.
+#[derive(Default)]
+pub(crate) struct ReencapState {
+    pub(crate) privkey: crate::types::FileInput,
+    pub(crate) passphrase: zeroize::Zeroizing<String>,
+    pub(crate) passphrase_visible: bool,
+    pub(crate) new_pubkey: crate::types::FileInput,
+    pub(crate) input: crate::types::FileInput,
+    pub(crate) status: crate::types::OpStatus,
+}
+
 impl PqfileApp {
+    // `ctx` only feeds the native worker thread and the web passkey prompt.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(feature = "webauthn-prf")),
+        allow(unused_variables)
+    )]
     pub(crate) fn handle_decrypt_batch(&mut self, ctx: &egui::Context) {
-        if self.decrypt_files.is_empty() {
-            self.decrypt_status = OpStatus::Err("Add at least one .pqf file.".to_owned());
+        if self.decrypt.files.is_empty() {
+            self.decrypt.status = OpStatus::Err("Add at least one .pqf file.".to_owned());
             return;
         }
         let target = match self.build_decrypt_target() {
             Ok(t) => t,
             Err(msg) => {
-                self.decrypt_status = OpStatus::Err(msg);
+                self.decrypt.status = OpStatus::Err(msg);
                 return;
             }
         };
-        self.decrypt_status = OpStatus::None;
-        self.decrypt_batch_summary = None;
+        self.decrypt.status = OpStatus::None;
+        self.decrypt.batch_summary = None;
+        // The batch holds its own copies now; don't leave the secrets sitting
+        // in the text fields, whatever the outcome.
+        self.decrypt.passphrase.zeroize();
+        self.decrypt.v10_passphrase.zeroize();
+        self.decrypt.factor.zeroize_pin();
 
-        let stealth = self.decrypt_stealth && self.decrypt_mode == DecryptMode::PrivateKey;
+        let stealth = self.decrypt.stealth && self.decrypt.mode == DecryptMode::PrivateKey;
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use crate::types::DecryptBatchJob;
-
             let confirm = self.settings.confirm_overwrite;
             #[cfg(feature = "audit")]
             let audit_settings = (
@@ -277,22 +311,16 @@ impl PqfileApp {
                 Some(PathBuf::from(&self.settings.output_dir))
             };
             let files: Vec<(usize, String, Vec<u8>, Option<PathBuf>)> = self
-                .decrypt_files
+                .decrypt
+                .files
                 .iter()
                 .enumerate()
                 .map(|(i, e)| (i, e.name.clone(), e.data.clone(), e.path.clone()))
                 .collect();
             let total = files.len();
 
-            let job = Arc::new(Mutex::new(DecryptBatchJob {
-                done: 0,
-                total,
-                results: Vec::new(),
-                finished: false,
-                current_file_bytes_done: 0,
-                current_file_bytes_total: 0,
-            }));
-            self.decrypt_batch_job = Some(Arc::clone(&job));
+            let job = Arc::new(Mutex::new(crate::types::BatchJob::new(total)));
+            self.decrypt.batch_job = Some(Arc::clone(&job));
 
             let ctx = ctx.clone();
             // Post-quantum crypto (esp. unoptimized debug builds) can use more
@@ -412,19 +440,23 @@ impl PqfileApp {
         #[cfg(target_arch = "wasm32")]
         {
             match target {
+                #[cfg(feature = "webauthn-prf")]
                 DecryptTarget::Passphrase {
-                    webauthn: Some(enrollment),
-                    ..
+                    passphrase,
+                    factors:
+                        SecondFactorInputs {
+                            webauthn: Some(enrollment),
+                            ..
+                        },
                 } => {
                     // WebAuthn PRF derivation is an async browser prompt, so
                     // it can't resolve synchronously the way every other
                     // second factor does. Kick it off and stop here -
                     // poll_decrypt_webauthn resumes once it sees the result.
-                    // No resume field needed (unlike encrypt): decrypt_v10_passphrase
-                    // is untouched in `self` and just re-read once this resolves.
+                    self.decrypt.webauthn_resume = Some(passphrase);
                     let pending: crate::types::WebAuthnPending<Zeroizing<[u8; 32]>> =
                         std::sync::Arc::new(std::sync::Mutex::new(None));
-                    self.decrypt_webauthn_derive_pending = Some(std::sync::Arc::clone(&pending));
+                    self.decrypt.webauthn_derive_pending = Some(std::sync::Arc::clone(&pending));
                     let ctx = ctx.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         let result = crate::webauthn::derive_secret(&enrollment).await;
@@ -434,7 +466,7 @@ impl PqfileApp {
                 }
                 other => match resolve_decrypt_target(other) {
                     Ok(resolved) => self.run_decrypt_wasm(resolved, stealth),
-                    Err(msg) => self.decrypt_status = OpStatus::Err(msg),
+                    Err(msg) => self.decrypt.status = OpStatus::Err(msg),
                 },
             }
         }
@@ -443,27 +475,32 @@ impl PqfileApp {
     /// Called once per frame: drains an outstanding WebAuthn PRF derivation
     /// kicked off by `handle_decrypt_batch` and, once it resolves, runs the
     /// decrypt batch that was deferred waiting for it.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
     pub(crate) fn poll_decrypt_webauthn(&mut self) {
-        let Some(pending) = &self.decrypt_webauthn_derive_pending else {
+        let Some(pending) = &self.decrypt.webauthn_derive_pending else {
             return;
         };
         let Some(result) = pending.lock().unwrap().take() else {
             return;
         };
-        self.decrypt_webauthn_derive_pending = None;
+        self.decrypt.webauthn_derive_pending = None;
+        let passphrase = self.decrypt.webauthn_resume.take();
         match result {
             Ok(secret) => {
-                let stealth = self.decrypt_stealth && self.decrypt_mode == DecryptMode::PrivateKey;
+                let Some(passphrase) = passphrase else {
+                    self.decrypt.status = OpStatus::Err("Decryption state was lost.".to_owned());
+                    return;
+                };
+                let stealth = self.decrypt.stealth && self.decrypt.mode == DecryptMode::PrivateKey;
                 let resolved = ResolvedDecryptTarget::Passphrase {
-                    passphrase: self.decrypt_v10_passphrase.clone(),
+                    passphrase,
                     keyfile: None,
                     fido2_secret: None,
                     webauthn_secret: Some(secret),
                 };
                 self.run_decrypt_wasm(resolved, stealth);
             }
-            Err(msg) => self.decrypt_status = OpStatus::Err(msg),
+            Err(msg) => self.decrypt.status = OpStatus::Err(msg),
         }
     }
 
@@ -473,7 +510,7 @@ impl PqfileApp {
     /// derivation completed (see `poll_decrypt_webauthn`).
     #[cfg(target_arch = "wasm32")]
     fn run_decrypt_wasm(&mut self, target: ResolvedDecryptTarget, stealth: bool) {
-        for entry in &mut self.decrypt_files {
+        for entry in &mut self.decrypt.files {
             // No filesystem to auto-detect a `.fec` sidecar from in the
             // browser - see `maybe_repair_fec`'s docs.
             let result = decrypt_entry(
@@ -498,79 +535,45 @@ impl PqfileApp {
         }
         if self.settings.auto_clear
             && self
-                .decrypt_files
+                .decrypt
+                .files
                 .iter()
                 .all(|e| matches!(e.status, OpStatus::Ok(_)))
         {
-            self.decrypt_privkey.clear();
-            self.decrypt_files.clear();
-            self.decrypt_passphrase.zeroize();
-            self.decrypt_v10_passphrase.zeroize();
+            self.decrypt.privkey.clear();
+            self.decrypt.files.clear();
+            self.decrypt.passphrase.zeroize();
+            self.decrypt.v10_passphrase.zeroize();
+            self.decrypt.factor.wipe_secrets();
         }
     }
 
     /// Validates the current mode's inputs and builds the `DecryptTarget` for
     /// the batch, without touching any hardware beyond what's already loaded.
     fn build_decrypt_target(&self) -> Result<DecryptTarget, String> {
-        match self.decrypt_mode {
+        match self.decrypt.mode {
             DecryptMode::PrivateKey => {
                 let priv_pem = self
-                    .decrypt_privkey
+                    .decrypt
+                    .privkey
                     .as_str()
                     .map(|s| Zeroizing::new(s.to_owned()))
                     .ok_or_else(|| "Load a private key first.".to_owned())?;
-                let unlock_passphrase = if self.decrypt_passphrase.is_empty() {
-                    None
-                } else {
-                    Some(Zeroizing::new((*self.decrypt_passphrase).clone()))
-                };
+                // Copied here; `handle_decrypt_batch` zeroizes the field itself.
+                let unlock_passphrase =
+                    (!self.decrypt.passphrase.is_empty()).then(|| self.decrypt.passphrase.clone());
                 Ok(DecryptTarget::PrivateKey {
                     priv_pem,
                     unlock_passphrase,
                 })
             }
             DecryptMode::Passphrase => {
-                if self.decrypt_v10_passphrase.is_empty() {
+                if self.decrypt.v10_passphrase.is_empty() {
                     return Err("Enter the passphrase.".to_owned());
                 }
-                let (keyfile, fido2, webauthn) = match self.decrypt_second_factor {
-                    SecondFactorMode::None => (None, None, None),
-                    SecondFactorMode::Keyfile => {
-                        let Some(data) = self.decrypt_keyfile.data.clone() else {
-                            return Err("Choose the keyfile used at encryption time.".to_owned());
-                        };
-                        (Some(data), None, None)
-                    }
-                    SecondFactorMode::Fido2 => {
-                        let Some(path) = self.decrypt_fido2_enrollment.path.clone() else {
-                            return Err("Choose the FIDO2 enrollment file.".to_owned());
-                        };
-                        #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                        let pin = if self.decrypt_fido2_pin.is_empty() {
-                            None
-                        } else {
-                            Some(self.decrypt_fido2_pin.clone())
-                        };
-                        #[cfg(not(all(not(target_arch = "wasm32"), feature = "fido2")))]
-                        let pin: Option<Zeroizing<String>> = None;
-                        (None, Some((path, pin)), None)
-                    }
-                    SecondFactorMode::WebAuthnPrf => {
-                        let Some(data) = self.decrypt_webauthn_enrollment.data.clone() else {
-                            return Err("Choose the WebAuthn enrollment file.".to_owned());
-                        };
-                        let text = std::str::from_utf8(&data).map_err(|_| {
-                            "Could not read the WebAuthn enrollment file.".to_owned()
-                        })?;
-                        let enrollment = crate::webauthn::Enrollment::parse(text)?;
-                        (None, None, Some(enrollment))
-                    }
-                };
                 Ok(DecryptTarget::Passphrase {
-                    passphrase: self.decrypt_v10_passphrase.clone(),
-                    keyfile,
-                    fido2,
-                    webauthn,
+                    passphrase: self.decrypt.v10_passphrase.clone(),
+                    factors: self.decrypt.factor.inputs(false)?,
                 })
             }
         }
@@ -594,18 +597,18 @@ impl PqfileApp {
         // ciphertext access without decrypting), so they're secondary links off the main
         // Decrypt flow rather than equally-weighted peer tabs — first-time users land
         // straight on the common path.
-        match self.decrypt_sub_tab {
+        match self.decrypt.sub_tab {
             DecryptSubTab::Decrypt => {
                 self.show_decrypt_section(ui, dark);
                 self.show_secondary_op_prompt(ui, dark);
             }
             DecryptSubTab::Rekey => {
                 self.show_back_to_decrypt_link(ui, dark);
-                self.show_rekey_section(ui, dark);
+                self.show_reencap_section(ui, dark, ReencapOp::Rekey);
             }
             DecryptSubTab::AddRecipient => {
                 self.show_back_to_decrypt_link(ui, dark);
-                self.show_add_recipient_section(ui, dark);
+                self.show_reencap_section(ui, dark, ReencapOp::AddRecipient);
             }
         }
     }
@@ -635,7 +638,7 @@ impl PqfileApp {
                 )
                 .clicked()
             {
-                self.decrypt_sub_tab = DecryptSubTab::Rekey;
+                self.decrypt.sub_tab = DecryptSubTab::Rekey;
             }
             ui.label(RichText::new("·").size(12.0).color(c_subtext(dark)));
             if ui
@@ -650,7 +653,7 @@ impl PqfileApp {
                 )
                 .clicked()
             {
-                self.decrypt_sub_tab = DecryptSubTab::AddRecipient;
+                self.decrypt.sub_tab = DecryptSubTab::AddRecipient;
             }
         });
     }
@@ -668,7 +671,7 @@ impl PqfileApp {
             )
             .clicked()
         {
-            self.decrypt_sub_tab = DecryptSubTab::Decrypt;
+            self.decrypt.sub_tab = DecryptSubTab::Decrypt;
         }
         ui.add_space(6.0);
     }
@@ -677,13 +680,15 @@ impl PqfileApp {
         ui.add_space(4.0);
 
         #[cfg(not(target_arch = "wasm32"))]
-        let job_running = self.decrypt_batch_job.is_some();
-        #[cfg(target_arch = "wasm32")]
-        let job_running = self.decrypt_webauthn_derive_pending.is_some();
+        let job_running = self.decrypt.batch_job.is_some();
+        #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
+        let job_running = self.decrypt.webauthn_derive_pending.is_some();
+        #[cfg(all(target_arch = "wasm32", not(feature = "webauthn-prf")))]
+        let job_running = false;
 
         seg_tabs(
             ui,
-            &mut self.decrypt_mode,
+            &mut self.decrypt.mode,
             &[
                 ("Private Key", DecryptMode::PrivateKey),
                 ("Passphrase", DecryptMode::Passphrase),
@@ -691,7 +696,7 @@ impl PqfileApp {
             dark,
         );
 
-        match self.decrypt_mode {
+        match self.decrypt.mode {
             DecryptMode::PrivateKey => {
                 // ── Private key ───────────────────────────────────────────
                 section_label(ui, "PRIVATE KEY", dark);
@@ -699,7 +704,7 @@ impl PqfileApp {
                     file_row(
                         ui,
                         "Private key (.pem)",
-                        &mut self.decrypt_privkey,
+                        &mut self.decrypt.privkey,
                         "PEM",
                         &["pem"],
                         dark,
@@ -709,7 +714,8 @@ impl PqfileApp {
 
                 // Show passphrase field only when the loaded key is encrypted.
                 let key_is_encrypted = self
-                    .decrypt_privkey
+                    .decrypt
+                    .privkey
                     .as_str()
                     .map(keygen::is_encrypted_key)
                     .unwrap_or(false);
@@ -717,15 +723,15 @@ impl PqfileApp {
                     section_label(ui, "PASSPHRASE", dark);
                     card(ui, c_card(dark), c_surface1(dark), |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut *self.decrypt_passphrase)
+                            egui::TextEdit::singleline(&mut *self.decrypt.passphrase)
                                 .hint_text("Enter passphrase for private key…")
                                 .password(true)
                                 .desired_width(f32::INFINITY),
                         );
                     });
                     ui.add_space(14.0);
-                } else if self.decrypt_privkey.loaded() {
-                    self.decrypt_passphrase.zeroize();
+                } else if self.decrypt.privkey.loaded() {
+                    self.decrypt.passphrase.zeroize();
                 }
 
                 // ── Options ─────────────────────────────────────────────
@@ -733,7 +739,7 @@ impl PqfileApp {
                     ui.horizontal(|ui| {
                         ui.add_enabled(
                             !job_running,
-                            egui::Checkbox::new(&mut self.decrypt_stealth, ""),
+                            egui::Checkbox::new(&mut self.decrypt.stealth, ""),
                         );
                         ui.label(
                             RichText::new("Stealth mode (file has no magic bytes / .pqf header)")
@@ -754,7 +760,7 @@ impl PqfileApp {
                 card(ui, c_card(dark), c_surface1(dark), |ui| {
                     ui.add_enabled(
                         !job_running,
-                        egui::TextEdit::singleline(&mut *self.decrypt_v10_passphrase)
+                        egui::TextEdit::singleline(&mut *self.decrypt.v10_passphrase)
                             .hint_text("Enter passphrase…")
                             .password(true)
                             .desired_width(f32::INFINITY),
@@ -769,66 +775,7 @@ impl PqfileApp {
                 );
                 ui.add_space(14.0);
 
-                section_label(ui, "SECOND FACTOR (IF ANY)", dark);
-                card(ui, c_card(dark), c_surface1(dark), |ui| {
-                    ui.add_enabled_ui(!job_running, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut self.decrypt_second_factor,
-                                SecondFactorMode::None,
-                                "None",
-                            );
-                            ui.selectable_value(
-                                &mut self.decrypt_second_factor,
-                                SecondFactorMode::Keyfile,
-                                "Keyfile",
-                            );
-                            #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                            ui.selectable_value(
-                                &mut self.decrypt_second_factor,
-                                SecondFactorMode::Fido2,
-                                "FIDO2 token",
-                            );
-                            // Disabled for now: see the matching comment in
-                            // tabs/encrypt.rs's second-factor selector.
-                            #[cfg(target_arch = "wasm32")]
-                            ui.add_enabled_ui(false, |ui| {
-                                ui.selectable_value(
-                                    &mut self.decrypt_second_factor,
-                                    SecondFactorMode::WebAuthnPrf,
-                                    "Passkey",
-                                )
-                            })
-                            .inner
-                            .on_hover_text(
-                                "Under implementation: browser/OS support for passkey-based \
-                                 encryption (WebAuthn PRF) is still too inconsistent to enable yet.",
-                            );
-                        });
-                        match self.decrypt_second_factor {
-                            SecondFactorMode::None => {}
-                            SecondFactorMode::Keyfile => {
-                                ui.add_space(6.0);
-                                file_row(
-                                    ui,
-                                    "Keyfile (same file used at encryption time)",
-                                    &mut self.decrypt_keyfile,
-                                    "",
-                                    &[],
-                                    dark,
-                                );
-                            }
-                            SecondFactorMode::Fido2 => {
-                                #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
-                                self.show_decrypt_fido2_second_factor(ui, dark);
-                            }
-                            SecondFactorMode::WebAuthnPrf => {
-                                #[cfg(target_arch = "wasm32")]
-                                self.show_decrypt_webauthn_second_factor(ui, dark);
-                            }
-                        }
-                    });
-                });
+                self.show_second_factor_card(ui, dark, job_running, false);
                 ui.add_space(14.0);
             }
         }
@@ -838,14 +785,14 @@ impl PqfileApp {
         let mut to_remove: Option<usize> = None;
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             ui.horizontal(|ui| {
-                if self.decrypt_files.is_empty() {
+                if self.decrypt.files.is_empty() {
                     ui.label(
                         RichText::new("No files added. Browse or drag and drop .pqf files")
                             .size(13.0)
                             .color(c_overlay(dark)),
                     );
                 } else {
-                    let n = self.decrypt_files.len();
+                    let n = self.decrypt.files.len();
                     ui.label(
                         RichText::new(format!("{n} file{}", if n == 1 { "" } else { "s" }))
                             .size(13.0)
@@ -863,7 +810,7 @@ impl PqfileApp {
                             )
                             .clicked()
                     {
-                        pick_pqf_files(std::sync::Arc::clone(&self.decrypt_batch_pending));
+                        pick_pqf_files(std::sync::Arc::clone(&self.decrypt.batch_pending));
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if !job_running
@@ -879,10 +826,10 @@ impl PqfileApp {
                             .on_hover_text("Recursively add every .pqf file inside a folder")
                             .clicked()
                     {
-                        pick_folder_pqf(std::sync::Arc::clone(&self.decrypt_batch_pending));
+                        pick_folder_pqf(std::sync::Arc::clone(&self.decrypt.batch_pending));
                     }
                     if !job_running
-                        && !self.decrypt_files.is_empty()
+                        && !self.decrypt.files.is_empty()
                         && ui
                             .add(
                                 egui::Button::new(
@@ -892,15 +839,15 @@ impl PqfileApp {
                             )
                             .clicked()
                     {
-                        self.decrypt_files.clear();
-                        self.decrypt_batch_summary = None;
+                        self.decrypt.files.clear();
+                        self.decrypt.batch_summary = None;
                     }
                 });
             });
 
             // Recent .pqf files when the list is empty (native only).
             #[cfg(not(target_arch = "wasm32"))]
-            if self.decrypt_files.is_empty()
+            if self.decrypt.files.is_empty()
                 && !job_running
                 && !self.recent_decrypt_files.is_empty()
             {
@@ -933,7 +880,7 @@ impl PqfileApp {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        self.decrypt_files.push(crate::types::MultiFileEntry {
+                        self.decrypt.files.push(crate::types::MultiFileEntry {
                             name,
                             data,
                             path: Some(p),
@@ -943,10 +890,10 @@ impl PqfileApp {
                 }
             }
 
-            if !self.decrypt_files.is_empty() {
+            if !self.decrypt.files.is_empty() {
                 ui.add_space(6.0);
                 scrollable_list(ui, "decrypt_files", 154.0, c_card(dark), |ui| {
-                    for (i, entry) in self.decrypt_files.iter().enumerate() {
+                    for (i, entry) in self.decrypt.files.iter().enumerate() {
                         let mut remove = false;
                         let w = ui.available_width();
                         ui.allocate_ui(egui::vec2(w, 22.0), |ui| {
@@ -1008,15 +955,15 @@ impl PqfileApp {
         });
 
         if let Some(i) = to_remove {
-            self.decrypt_files.remove(i);
+            self.decrypt.files.remove(i);
         }
         ui.add_space(14.0);
 
         // ── Decrypt All button ────────────────────────────────────────────────
-        let n = self.decrypt_files.len();
-        let mode_ready = match self.decrypt_mode {
-            DecryptMode::PrivateKey => self.decrypt_privkey.loaded(),
-            DecryptMode::Passphrase => !self.decrypt_v10_passphrase.is_empty(),
+        let n = self.decrypt.files.len();
+        let mode_ready = match self.decrypt.mode {
+            DecryptMode::PrivateKey => self.decrypt.privkey.loaded(),
+            DecryptMode::Passphrase => !self.decrypt.v10_passphrase.is_empty(),
         };
         let ready = mode_ready && n > 0 && !job_running;
         let btn_label = if n == 0 {
@@ -1059,7 +1006,7 @@ impl PqfileApp {
 
         // ── Progress bar while running ────────────────────────────────────────
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(job) = &self.decrypt_batch_job {
+        if let Some(job) = &self.decrypt.batch_job {
             if let Ok(g) = job.try_lock() {
                 let fraction = if g.total > 0 {
                     g.done as f32 / g.total as f32
@@ -1088,34 +1035,32 @@ impl PqfileApp {
         }
 
         // Batch operation summary
-        if let Some(summary) = self.decrypt_batch_summary.clone() {
+        if let Some(summary) = self.decrypt.batch_summary.clone() {
             show_status(ui, &summary, dark);
         }
 
-        show_status(ui, &self.decrypt_status, dark);
+        show_status(ui, &self.decrypt.status, dark);
     }
 
-    // ── Rekey ─────────────────────────────────────────────────────────────
+    // ── Rekey / Add Recipient ─────────────────────────────────────────────
 
-    fn show_rekey_section(&mut self, ui: &mut egui::Ui, dark: bool) {
+    fn show_reencap_section(&mut self, ui: &mut egui::Ui, dark: bool, op: ReencapOp) {
+        let text = op.text();
         ui.add_space(4.0);
-        section_label(ui, "REKEY FILE", dark);
+        section_label(ui, text.heading, dark);
         ui.label(
-            RichText::new(
-                "Transfer a .pqf file to a new recipient without decrypting the payload. \
-                 The session key is decapsulated with the old private key and re-encapsulated \
-                 for the new recipient. The encrypted content is untouched.",
-            )
-            .size(12.0)
-            .color(c_subtext(dark)),
+            RichText::new(text.description)
+                .size(12.0)
+                .color(c_subtext(dark)),
         );
         ui.add_space(6.0);
+        let state = self.reencap_state(op);
         let mut pp_submitted = false;
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             file_row(
                 ui,
-                "Old private key (for decapsulation)",
-                &mut self.rekey_privkey,
+                text.privkey_label,
+                &mut state.privkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -1123,9 +1068,9 @@ impl PqfileApp {
             ui.add_space(4.0);
             pp_submitted = passphrase_row(
                 ui,
-                "Old key passphrase:",
-                &mut self.rekey_privkey_passphrase,
-                &mut self.rekey_privkey_passphrase_visible,
+                text.passphrase_label,
+                &mut state.passphrase,
+                &mut state.passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -1133,7 +1078,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "New recipient public key",
-                &mut self.rekey_new_pubkey,
+                &mut state.new_pubkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -1141,8 +1086,8 @@ impl PqfileApp {
             ui.add_space(4.0);
             file_row(
                 ui,
-                "Encrypted file to rekey (.pqf)",
-                &mut self.rekey_input,
+                text.input_label,
+                &mut state.input,
                 "PQF",
                 &["pqf"],
                 dark,
@@ -1150,226 +1095,131 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.rekey_privkey.loaded()
-            && self.rekey_new_pubkey.loaded()
-            && self.rekey_input.loaded();
-        crate::widgets::action_button(
-            ui,
-            "🔄  Rekey File",
-            160.0,
-            ready,
-            pp_submitted,
-            dark,
-            || {
-                self.do_rekey();
-            },
-        );
+        let ready = state.privkey.loaded() && state.new_pubkey.loaded() && state.input.loaded();
+        crate::widgets::action_button(ui, text.button, 160.0, ready, pp_submitted, dark, || {
+            self.do_reencap(op);
+        });
 
-        show_status(ui, &self.rekey_status, dark);
+        show_status(ui, &self.reencap_state(op).status, dark);
     }
 
-    fn do_rekey(&mut self) {
-        let old_priv = match self.rekey_privkey.as_str().map(str::to_owned) {
-            Some(s) => s,
-            None => {
-                self.rekey_status = OpStatus::Err("Load the old private key first.".to_owned());
-                return;
-            }
-        };
-        let new_pub = match self.rekey_new_pubkey.as_str().map(str::to_owned) {
-            Some(s) => s,
-            None => {
-                self.rekey_status =
-                    OpStatus::Err("Load the new recipient public key first.".to_owned());
-                return;
-            }
-        };
-        let data = match self.rekey_input.data.clone() {
-            Some(d) => d,
-            None => {
-                self.rekey_status =
-                    OpStatus::Err("Choose the .pqf file to rekey first.".to_owned());
-                return;
-            }
-        };
-        let passphrase = if self.rekey_privkey_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.rekey_privkey_passphrase).clone(),
-            ))
-        };
-
-        let mut output = Vec::new();
-        let mut reader = Cursor::new(&data);
-        match rekey::rekey_stream(
-            &old_priv,
-            &new_pub,
-            &mut reader,
-            &mut output,
-            passphrase.as_deref().map(String::as_str),
-        ) {
-            Ok(()) => {
-                let out_name = self.rekey_input.name.clone();
-                #[cfg(not(target_arch = "wasm32"))]
-                let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.rekey_input.path.as_deref(),
-                    &out_name,
-                    &self.settings.output_dir,
-                    |p| p.to_path_buf(),
-                ));
-                #[cfg(target_arch = "wasm32")]
-                let native_path: Option<PathBuf> = None;
-                self.rekey_status = save_result(
-                    &out_name,
-                    &output,
-                    native_path,
-                    self.settings.confirm_overwrite,
-                );
-            }
-            Err(e) => {
-                self.rekey_status = OpStatus::Err(e.to_string());
-            }
+    fn reencap_state(&mut self, op: ReencapOp) -> &mut ReencapState {
+        match op {
+            ReencapOp::Rekey => &mut self.decrypt.rekey,
+            ReencapOp::AddRecipient => &mut self.decrypt.add_recipient,
         }
     }
 
-    // ── Add Recipient ────────────────────────────────────────────────────
-
-    fn show_add_recipient_section(&mut self, ui: &mut egui::Ui, dark: bool) {
-        ui.add_space(4.0);
-        section_label(ui, "ADD RECIPIENT", dark);
-        ui.label(
-            RichText::new(
-                "Add a new recipient to a v4/v7/v8 multi-recipient .pqf file without \
-                 re-encrypting the payload. The session key is recovered with an existing \
-                 recipient's private key and re-encapsulated for the new recipient. The \
-                 encrypted content is untouched.",
-            )
-            .size(12.0)
-            .color(c_subtext(dark)),
-        );
-        ui.add_space(6.0);
-        let mut pp_submitted = false;
-        card(ui, c_card(dark), c_surface1(dark), |ui| {
-            file_row(
-                ui,
-                "Existing recipient's private key (for decapsulation)",
-                &mut self.add_recipient_privkey,
-                "PEM",
-                &["pem"],
-                dark,
-            );
-            ui.add_space(4.0);
-            pp_submitted = passphrase_row(
-                ui,
-                "Existing key passphrase:",
-                &mut self.add_recipient_privkey_passphrase,
-                &mut self.add_recipient_privkey_passphrase_visible,
-                "Leave empty for an unencrypted key",
-                dark,
-            );
-            ui.add_space(4.0);
-            file_row(
-                ui,
-                "New recipient public key",
-                &mut self.add_recipient_new_pubkey,
-                "PEM",
-                &["pem"],
-                dark,
-            );
-            ui.add_space(4.0);
-            file_row(
-                ui,
-                "Encrypted file to add a recipient to (.pqf)",
-                &mut self.add_recipient_input,
-                "PQF",
-                &["pqf"],
-                dark,
-            );
-        });
-        ui.add_space(8.0);
-
-        let ready = self.add_recipient_privkey.loaded()
-            && self.add_recipient_new_pubkey.loaded()
-            && self.add_recipient_input.loaded();
-        crate::widgets::action_button(
-            ui,
-            "➕  Add Recipient",
-            160.0,
-            ready,
-            pp_submitted,
-            dark,
-            || {
-                self.do_add_recipient();
-            },
-        );
-
-        show_status(ui, &self.add_recipient_status, dark);
-    }
-
-    fn do_add_recipient(&mut self) {
-        let existing_priv = match self.add_recipient_privkey.as_str().map(str::to_owned) {
-            Some(s) => s,
-            None => {
-                self.add_recipient_status =
-                    OpStatus::Err("Load an existing recipient's private key first.".to_owned());
+    pub(crate) fn do_reencap(&mut self, op: ReencapOp) {
+        let text = op.text();
+        #[cfg(not(target_arch = "wasm32"))]
+        let output_dir = self.settings.output_dir.clone();
+        let confirm_overwrite = self.settings.confirm_overwrite;
+        let state = self.reencap_state(op);
+        let Some(old_priv) = state.privkey.as_str().map(str::to_owned) else {
+            state.status = OpStatus::Err(text.missing_privkey.to_owned());
+            return;
+        };
+        let new_pub = match state
+            .new_pubkey
+            .recipient_pem("Load the new recipient public key first.")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                state.status = OpStatus::Err(e);
                 return;
             }
         };
-        let new_pub = match self.add_recipient_new_pubkey.as_str().map(str::to_owned) {
-            Some(s) => s,
-            None => {
-                self.add_recipient_status =
-                    OpStatus::Err("Load the new recipient public key first.".to_owned());
-                return;
-            }
+        let Some(data) = state.input.data.clone() else {
+            state.status = OpStatus::Err(text.missing_input.to_owned());
+            return;
         };
-        let data = match self.add_recipient_input.data.clone() {
-            Some(d) => d,
-            None => {
-                self.add_recipient_status =
-                    OpStatus::Err("Choose the .pqf file to add a recipient to first.".to_owned());
-                return;
-            }
-        };
-        let passphrase = if self.add_recipient_privkey_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.add_recipient_privkey_passphrase).clone(),
-            ))
-        };
+        let passphrase = crate::widgets::take_passphrase(&mut state.passphrase);
+        let passphrase = passphrase.as_deref().map(String::as_str);
 
         let mut output = Vec::new();
         let mut reader = Cursor::new(&data);
-        match add_recipient::add_recipient_stream(
-            &existing_priv,
-            &new_pub,
-            &mut reader,
-            &mut output,
-            passphrase.as_deref().map(String::as_str),
-        ) {
-            Ok(_info) => {
-                let out_name = self.add_recipient_input.name.clone();
+        let result = match op {
+            ReencapOp::Rekey => {
+                rekey::rekey_stream(&old_priv, &new_pub, &mut reader, &mut output, passphrase)
+            }
+            ReencapOp::AddRecipient => add_recipient::add_recipient_stream(
+                &old_priv,
+                &new_pub,
+                &mut reader,
+                &mut output,
+                passphrase,
+            )
+            .map(|_info| ()),
+        };
+        state.status = match result {
+            Ok(()) => {
+                let out_name = state.input.name.clone();
                 #[cfg(not(target_arch = "wasm32"))]
                 let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.add_recipient_input.path.as_deref(),
+                    state.input.path.as_deref(),
                     &out_name,
-                    &self.settings.output_dir,
+                    &output_dir,
                     |p| p.to_path_buf(),
                 ));
                 #[cfg(target_arch = "wasm32")]
                 let native_path: Option<PathBuf> = None;
-                self.add_recipient_status = save_result(
-                    &out_name,
-                    &output,
-                    native_path,
-                    self.settings.confirm_overwrite,
-                );
+                save_result(&out_name, &output, native_path, confirm_overwrite)
             }
-            Err(e) => {
-                self.add_recipient_status = OpStatus::Err(e.to_string());
-            }
+            Err(e) => OpStatus::Err(e.to_string()),
+        };
+    }
+}
+
+/// Which of the two re-encapsulation sub-sections is being shown or run.
+#[derive(Clone, Copy)]
+pub(crate) enum ReencapOp {
+    Rekey,
+    AddRecipient,
+}
+
+/// The per-operation wording of a re-encapsulation sub-section.
+struct ReencapText {
+    heading: &'static str,
+    description: &'static str,
+    privkey_label: &'static str,
+    passphrase_label: &'static str,
+    input_label: &'static str,
+    button: &'static str,
+    missing_privkey: &'static str,
+    missing_input: &'static str,
+}
+
+impl ReencapOp {
+    fn text(self) -> ReencapText {
+        match self {
+            ReencapOp::Rekey => ReencapText {
+                heading: "REKEY FILE",
+                description: "Transfer a .pqf file to a new recipient without decrypting the \
+                              payload. The session key is decapsulated with the old private \
+                              key and re-encapsulated for the new recipient. The encrypted \
+                              content is untouched.",
+                privkey_label: "Old private key (for decapsulation)",
+                passphrase_label: "Old key passphrase:",
+                input_label: "Encrypted file to rekey (.pqf)",
+                button: "🔄  Rekey File",
+                missing_privkey: "Load the old private key first.",
+                missing_input: "Choose the .pqf file to rekey first.",
+            },
+            ReencapOp::AddRecipient => ReencapText {
+                heading: "ADD RECIPIENT",
+                description: "Add a new recipient to a v4/v7/v8 multi-recipient .pqf file \
+                              without re-encrypting the payload. The session key is \
+                              recovered with an existing recipient's private key and \
+                              re-encapsulated for the new recipient. The encrypted content \
+                              is untouched.",
+                privkey_label: "Existing recipient's private key (for decapsulation)",
+                passphrase_label: "Existing key passphrase:",
+                input_label: "Encrypted file to add a recipient to (.pqf)",
+                button: "➕  Add Recipient",
+                missing_privkey: "Load an existing recipient's private key first.",
+                missing_input: "Choose the .pqf file to add a recipient to first.",
+            },
         }
     }
 }

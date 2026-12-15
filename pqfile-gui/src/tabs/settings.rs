@@ -319,6 +319,34 @@ impl PqfileApp {
                     dark,
                 );
             }
+            ui.add_space(8.0);
+            match self.pq_only_env {
+                None => setting_toggle(
+                    ui,
+                    &mut self.settings.pq_only,
+                    "Post-quantum only",
+                    "Refuse operations that rely on classical cryptography alone: sealed \
+                     sender (X25519) and importing SSH keys (Ed25519). Like the CLI's --pq-only.",
+                    dark,
+                ),
+                Some(forced) => {
+                    let mut shown = forced;
+                    ui.add_enabled_ui(false, |ui| {
+                        setting_toggle(
+                            ui,
+                            &mut shown,
+                            "Post-quantum only",
+                            &format!(
+                                "Set to {} for this session by the {} environment variable, \
+                                 which overrides this setting.",
+                                if forced { "on" } else { "off" },
+                                crate::pq_policy::ENV_VAR
+                            ),
+                            dark,
+                        );
+                    });
+                }
+            }
             #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
             {
                 ui.add_space(8.0);
@@ -533,19 +561,19 @@ impl PqfileApp {
     }
 
     fn clear_all_inputs(&mut self) {
-        self.encrypt_pubkey.clear();
-        self.encrypt_recipients.clear();
-        self.encrypt_files.clear();
-        if let Ok(mut g) = self.encrypt_batch_pending.try_lock() {
+        self.encrypt.pubkey.clear();
+        self.encrypt.recipients.clear();
+        self.encrypt.files.clear();
+        if let Ok(mut g) = self.encrypt.batch_pending.try_lock() {
             g.take();
         }
-        self.decrypt_privkey.clear();
-        self.decrypt_files.clear();
-        if let Ok(mut g) = self.decrypt_batch_pending.try_lock() {
+        self.decrypt.privkey.clear();
+        self.decrypt.files.clear();
+        if let Ok(mut g) = self.decrypt.batch_pending.try_lock() {
             g.take();
         }
-        self.decrypt_status = OpStatus::None;
-        self.keygen_status = OpStatus::None;
+        self.decrypt.status = OpStatus::None;
+        self.keygen.status = OpStatus::None;
     }
 
     fn clear_recent_history(&mut self) {

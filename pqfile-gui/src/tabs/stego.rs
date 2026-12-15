@@ -9,6 +9,47 @@ use eframe::egui::{self, RichText, Vec2};
 use pqfile::stego;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Keys tab: Steganographic Key Backup panel state (Bury / Exhume).
+pub(crate) struct StegoState {
+    pub(crate) sub_tab: StegoSubTab,
+    pub(crate) bury_cover: crate::types::FileInput,
+    pub(crate) bury_payload: crate::types::FileInput,
+    pub(crate) bury_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) bury_passphrase_confirm: zeroize::Zeroizing<String>,
+    pub(crate) bury_passphrase_visible: bool,
+    pub(crate) bury_status: crate::types::OpStatus,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) bury_output_path: Option<String>,
+    pub(crate) exhume_image: crate::types::FileInput,
+    pub(crate) exhume_filename: String,
+    pub(crate) exhume_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) exhume_passphrase_visible: bool,
+    pub(crate) exhume_status: crate::types::OpStatus,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) exhume_output_path: Option<String>,
+}
+
+impl Default for StegoState {
+    fn default() -> Self {
+        Self {
+            sub_tab: StegoSubTab::default(),
+            bury_cover: Default::default(),
+            bury_payload: Default::default(),
+            bury_passphrase: Default::default(),
+            bury_passphrase_confirm: Default::default(),
+            bury_passphrase_visible: false,
+            bury_status: crate::types::OpStatus::None,
+            bury_output_path: None,
+            exhume_image: Default::default(),
+            exhume_filename: "recovered".to_owned(),
+            exhume_passphrase: Default::default(),
+            exhume_passphrase_visible: false,
+            exhume_status: crate::types::OpStatus::None,
+            exhume_output_path: None,
+        }
+    }
+}
+
 impl PqfileApp {
     pub(crate) fn show_stego_section(&mut self, ui: &mut egui::Ui, dark: bool) {
         ui.label(
@@ -26,11 +67,11 @@ impl PqfileApp {
         ui.add_space(8.0);
         seg_tabs(
             ui,
-            &mut self.stego_sub_tab,
+            &mut self.stego.sub_tab,
             &[("Bury", StegoSubTab::Bury), ("Exhume", StegoSubTab::Exhume)],
             dark,
         );
-        match self.stego_sub_tab {
+        match self.stego.sub_tab {
             StegoSubTab::Bury => self.show_stego_bury_section(ui, dark),
             StegoSubTab::Exhume => self.show_stego_exhume_section(ui, dark),
         }
@@ -44,7 +85,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Cover image",
-                &mut self.stego_bury_cover,
+                &mut self.stego.bury_cover,
                 "Image",
                 &["png", "jpg", "jpeg"],
                 dark,
@@ -53,17 +94,17 @@ impl PqfileApp {
             file_row(
                 ui,
                 "File to hide (ideally passphrase-encrypted)",
-                &mut self.stego_bury_payload,
+                &mut self.stego.bury_payload,
                 "Any file",
                 &[],
                 dark,
             );
             ui.add_space(4.0);
-            let mut visible = self.stego_bury_passphrase_visible;
+            let mut visible = self.stego.bury_passphrase_visible;
             passphrase_row(
                 ui,
                 "Passphrase:",
-                &mut self.stego_bury_passphrase,
+                &mut self.stego.bury_passphrase,
                 &mut visible,
                 "keys detection and recovery",
                 dark,
@@ -71,12 +112,12 @@ impl PqfileApp {
             passphrase_row(
                 ui,
                 "Confirm:",
-                &mut self.stego_bury_passphrase_confirm,
+                &mut self.stego.bury_passphrase_confirm,
                 &mut visible,
                 "repeat passphrase",
                 dark,
             );
-            self.stego_bury_passphrase_visible = visible;
+            self.stego.bury_passphrase_visible = visible;
         });
         ui.add_space(4.0);
         ui.label(
@@ -90,9 +131,9 @@ impl PqfileApp {
         );
         ui.add_space(8.0);
 
-        let ready = self.stego_bury_cover.loaded()
-            && self.stego_bury_payload.loaded()
-            && !self.stego_bury_passphrase.is_empty();
+        let ready = self.stego.bury_cover.loaded()
+            && self.stego.bury_payload.loaded()
+            && !self.stego.bury_passphrase.is_empty();
         if ui
             .add_enabled(
                 ready,
@@ -114,42 +155,45 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::widgets::reveal_button_if_ok(
             ui,
-            &self.stego_bury_status,
-            &self.stego_bury_output_path,
+            &self.stego.bury_status,
+            &self.stego.bury_output_path,
             dark,
         );
 
-        show_status(ui, &self.stego_bury_status, dark);
+        show_status(ui, &self.stego.bury_status, dark);
     }
 
     pub(crate) fn do_stego_bury(&mut self) {
-        let cover = match self.stego_bury_cover.data.clone() {
+        let cover = match self.stego.bury_cover.data.clone() {
             Some(d) => d,
             None => {
-                self.stego_bury_status = OpStatus::Err("Load a cover image first.".to_owned());
+                self.stego.bury_status = OpStatus::Err("Load a cover image first.".to_owned());
                 return;
             }
         };
         // The payload is nominally key material: keep the working copy zeroized.
-        let payload = match self.stego_bury_payload.data.clone() {
+        let payload = match self.stego.bury_payload.data.clone() {
             Some(d) => Zeroizing::new(d),
             None => {
-                self.stego_bury_status = OpStatus::Err("Choose a file to hide first.".to_owned());
+                self.stego.bury_status = OpStatus::Err("Choose a file to hide first.".to_owned());
                 return;
             }
         };
-        if *self.stego_bury_passphrase != *self.stego_bury_passphrase_confirm {
-            self.stego_bury_status = OpStatus::Err("Passphrases do not match.".to_owned());
+        if *self.stego.bury_passphrase != *self.stego.bury_passphrase_confirm {
+            self.stego.bury_status = OpStatus::Err("Passphrases do not match.".to_owned());
             return;
         }
 
-        match stego::bury(&cover, &payload, &self.stego_bury_passphrase) {
+        // Consumed from here on: the fields are wiped whatever the outcome.
+        let passphrase = std::mem::take(&mut self.stego.bury_passphrase);
+        self.stego.bury_passphrase_confirm.zeroize();
+        match stego::bury(&cover, &payload, &passphrase) {
             Ok(png_bytes) => {
-                let stem = file_stem(&self.stego_bury_payload.name);
+                let stem = file_stem(&self.stego.bury_payload.name);
                 let out_name = format!("{stem}-hidden.png");
                 #[cfg(not(target_arch = "wasm32"))]
                 let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.stego_bury_cover.path.as_deref(),
+                    self.stego.bury_cover.path.as_deref(),
                     &out_name,
                     &self.settings.output_dir,
                     |p| p.with_file_name(&out_name),
@@ -158,23 +202,19 @@ impl PqfileApp {
                 let native_path: Option<std::path::PathBuf> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    self.stego_bury_output_path = native_path
+                    self.stego.bury_output_path = native_path
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
                 }
-                self.stego_bury_status = save_result(
+                self.stego.bury_status = save_result(
                     &out_name,
                     &png_bytes,
                     native_path,
                     self.settings.confirm_overwrite,
                 );
-                if matches!(self.stego_bury_status, OpStatus::Ok(_)) {
-                    self.stego_bury_passphrase.zeroize();
-                    self.stego_bury_passphrase_confirm.zeroize();
-                }
             }
             Err(e) => {
-                self.stego_bury_status = OpStatus::Err(e.to_string());
+                self.stego.bury_status = OpStatus::Err(e.to_string());
             }
         }
     }
@@ -187,7 +227,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Image produced by Bury",
-                &mut self.stego_exhume_image,
+                &mut self.stego.exhume_image,
                 "Image",
                 &["png"],
                 dark,
@@ -196,8 +236,8 @@ impl PqfileApp {
             passphrase_row(
                 ui,
                 "Passphrase:",
-                &mut self.stego_exhume_passphrase,
-                &mut self.stego_exhume_passphrase_visible,
+                &mut self.stego.exhume_passphrase,
+                &mut self.stego.exhume_passphrase_visible,
                 "as set at bury time",
                 dark,
             );
@@ -210,14 +250,14 @@ impl PqfileApp {
                         .color(c_subtext(dark)),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.stego_exhume_filename)
+                    egui::TextEdit::singleline(&mut self.stego.exhume_filename)
                         .desired_width(row_w),
                 );
             });
         });
         ui.add_space(8.0);
 
-        let ready = self.stego_exhume_image.loaded() && !self.stego_exhume_passphrase.is_empty();
+        let ready = self.stego.exhume_image.loaded() && !self.stego.exhume_passphrase.is_empty();
         if ui
             .add_enabled(
                 ready,
@@ -241,35 +281,37 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::widgets::reveal_button_if_ok(
             ui,
-            &self.stego_exhume_status,
-            &self.stego_exhume_output_path,
+            &self.stego.exhume_status,
+            &self.stego.exhume_output_path,
             dark,
         );
 
-        show_status(ui, &self.stego_exhume_status, dark);
+        show_status(ui, &self.stego.exhume_status, dark);
     }
 
     pub(crate) fn do_stego_exhume(&mut self) {
-        let image = match self.stego_exhume_image.data.clone() {
+        let image = match self.stego.exhume_image.data.clone() {
             Some(d) => d,
             None => {
-                self.stego_exhume_status = OpStatus::Err("Load an image first.".to_owned());
+                self.stego.exhume_status = OpStatus::Err("Load an image first.".to_owned());
                 return;
             }
         };
 
-        match stego::exhume(&image, &self.stego_exhume_passphrase) {
+        // Consumed from here on: the field is wiped whatever the outcome.
+        let passphrase = std::mem::take(&mut self.stego.exhume_passphrase);
+        match stego::exhume(&image, &passphrase) {
             Ok(recovered) => {
                 // Typically a private key: keep the in-memory copy zeroized.
                 let recovered = Zeroizing::new(recovered);
-                let out_name = if self.stego_exhume_filename.trim().is_empty() {
+                let out_name = if self.stego.exhume_filename.trim().is_empty() {
                     "recovered".to_owned()
                 } else {
-                    self.stego_exhume_filename.trim().to_owned()
+                    self.stego.exhume_filename.trim().to_owned()
                 };
                 #[cfg(not(target_arch = "wasm32"))]
                 let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.stego_exhume_image.path.as_deref(),
+                    self.stego.exhume_image.path.as_deref(),
                     &out_name,
                     &self.settings.output_dir,
                     |p| p.with_file_name(&out_name),
@@ -278,22 +320,19 @@ impl PqfileApp {
                 let native_path: Option<std::path::PathBuf> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    self.stego_exhume_output_path = native_path
+                    self.stego.exhume_output_path = native_path
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
                 }
-                self.stego_exhume_status = save_result_private(
+                self.stego.exhume_status = save_result_private(
                     &out_name,
                     &recovered,
                     native_path,
                     self.settings.confirm_overwrite,
                 );
-                if matches!(self.stego_exhume_status, OpStatus::Ok(_)) {
-                    self.stego_exhume_passphrase.zeroize();
-                }
             }
             Err(e) => {
-                self.stego_exhume_status = OpStatus::Err(e.to_string());
+                self.stego.exhume_status = OpStatus::Err(e.to_string());
             }
         }
     }

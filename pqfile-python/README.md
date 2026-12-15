@@ -15,7 +15,8 @@ pip install pqfile
 
 Published on [PyPI](https://pypi.org/project/pqfile/) with prebuilt wheels for
 Windows, macOS (x86_64 and arm64), and Linux (manylinux) - no Rust toolchain
-needed to install it.
+needed to install it. Each platform ships one abi3 wheel that works on every
+CPython from 3.9 up.
 
 To build from source instead (e.g. to work on the bindings themselves):
 

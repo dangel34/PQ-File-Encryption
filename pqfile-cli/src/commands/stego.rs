@@ -2,12 +2,11 @@
 //! inside a cover image's pixel data under a passphrase that keys detection
 //! itself.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use pqfile::error::PqfileError;
 
-use crate::io_util::{ensure_overwrite_allowed, write_private_file, AtomicOutput};
+use crate::io_util::{ensure_overwrite_allowed, write_private_file};
 use crate::json_util::{json_object, kv_str};
 use crate::prompts::{prompt_new_passphrase, prompt_passphrase};
 
@@ -35,9 +34,7 @@ pub(crate) fn run_bury(
     let payload = zeroize::Zeroizing::new(std::fs::read(file)?);
     let passphrase = prompt_new_passphrase()?;
     let stego_png = pqfile::stego::bury(&cover, &payload, &passphrase)?;
-    let mut out = AtomicOutput::new(&output)?;
-    out.write_all(&stego_png)?;
-    out.commit()?;
+    pqfile::atomic_output::write_atomic(&output, &stego_png)?;
 
     if json {
         println!(

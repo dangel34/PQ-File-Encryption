@@ -68,6 +68,13 @@ impl AtomicFileWriter {
         })
     }
 
+    /// The temporary file's path, for a caller that needs to re-read or
+    /// adjust (e.g. copy permissions onto) the staged result before
+    /// [`commit`](Self::commit). Flush first if reading it back.
+    pub fn tmp_path(&self) -> &Path {
+        &self.tmp
+    }
+
     /// Flushes and `fsync`s the temporary file, then atomically renames it to
     /// `target`. On Unix, also `fsync`s the parent directory afterward so the
     /// rename (a directory-entry update) is itself durable against a crash.
@@ -89,6 +96,15 @@ impl AtomicFileWriter {
         self.committed = true;
         Ok(())
     }
+}
+
+/// One-shot helper: writes `data` to `target` through an
+/// [`AtomicFileWriter`] and commits it, so `target` is either fully replaced
+/// or left untouched.
+pub fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
+    let mut w = AtomicFileWriter::new(target)?;
+    w.write_all(data)?;
+    w.commit()
 }
 
 impl Write for AtomicFileWriter {
@@ -146,6 +162,16 @@ mod tests {
         }
         let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn write_atomic_replaces_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out.bin");
+        std::fs::write(&target, b"old").unwrap();
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

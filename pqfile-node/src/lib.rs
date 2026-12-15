@@ -12,13 +12,9 @@
 
 #![deny(clippy::all)]
 
-use std::fs::File;
-use std::io::{BufReader, Cursor};
-
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use pqfile::atomic_output::AtomicFileWriter;
 use zeroize::Zeroizing;
 
 /// Converts a `pqfile::PqfileError` into a `napi::Error`, preserving the
@@ -26,8 +22,7 @@ use zeroize::Zeroizing;
 /// (documented in `docs/ERROR_CODES.md`) is appended so scripts can match on
 /// it without parsing the message text.
 fn map_err(e: pqfile::PqfileError) -> Error {
-    let code = e.code();
-    Error::new(Status::GenericFailure, format!("{e} (code {code})"))
+    Error::new(Status::GenericFailure, pqfile::simple::error_message(&e))
 }
 
 /// Runs a task body, turning a Rust panic into a rejected `Promise`.
@@ -154,7 +149,10 @@ impl Task for KeygenTask {
 #[napi(ts_return_type = "Promise<KeyPair>")]
 pub fn keygen(level: Option<u32>, passphrase: Option<String>) -> AsyncTask<KeygenTask> {
     AsyncTask::new(KeygenTask {
-        level: level.unwrap_or(768) as u16,
+        // Not `as u16`: that would wrap 66304 to 768 and silently accept it.
+        // An out-of-range value becomes 0, which keygen rejects as an
+        // invalid level (a rejected Promise with the usual error code).
+        level: u16::try_from(level.unwrap_or(768)).unwrap_or(0),
         passphrase: passphrase.map(Zeroizing::new),
     })
 }
@@ -346,18 +344,9 @@ impl Task for EncryptBytesTask {
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
+        // Ciphertext is not secret, so a plain Vec is fine here.
         guarded(|| {
-            // Ciphertext is not secret, so a plain Vec is fine here.
-            let mut output = Vec::new();
-            pqfile::encrypt::encrypt_stream(
-                &self.pubkey_pem,
-                self.plaintext.len() as u64,
-                pqfile::CHUNK_SIZE,
-                &mut Cursor::new(self.plaintext.as_slice()),
-                &mut output,
-            )
-            .map_err(map_err)?;
-            Ok(output)
+            pqfile::simple::encrypt_bytes(&self.pubkey_pem, &self.plaintext).map_err(map_err)
         })
     }
 
@@ -387,20 +376,16 @@ impl Task for DecryptBytesTask {
     type JsValue = SecretBytes;
 
     fn compute(&mut self) -> Result<Self::Output> {
+        // A wiped-on-drop buffer that never reallocates for uncompressed
+        // files (see pqfile::simple::decrypt_bytes).
         guarded(|| {
-            // Pre-sized so the buffer never reallocates (which would free an
-            // unzeroized copy of the plaintext) for uncompressed files, whose
-            // plaintext is never longer than the ciphertext. On failure the
-            // partly-decrypted output is wiped when it drops.
-            let mut output = Zeroizing::new(Vec::with_capacity(self.ciphertext.len()));
-            pqfile::decrypt::decrypt_stream(
+            pqfile::simple::decrypt_bytes(
                 &self.privkey_pem,
-                &mut Cursor::new(&self.ciphertext),
-                &mut *output,
+                &self.ciphertext,
                 self.passphrase.as_deref().map(|p| p.as_str()),
             )
-            .map_err(map_err)?;
-            Ok(SecretBytes(output))
+            .map(SecretBytes)
+            .map_err(map_err)
         })
     }
 
@@ -436,22 +421,12 @@ impl Task for EncryptFileTask {
 
     fn compute(&mut self) -> Result<Self::Output> {
         guarded(|| {
-            let run = || -> std::result::Result<(), pqfile::PqfileError> {
-                let input = File::open(&self.input_path)?;
-                let original_size = input.metadata()?.len();
-                let mut reader = BufReader::new(input);
-                let mut writer = AtomicFileWriter::new(self.output_path.as_ref())?;
-                pqfile::encrypt::encrypt_stream(
-                    &self.pubkey_pem,
-                    original_size,
-                    pqfile::CHUNK_SIZE,
-                    &mut reader,
-                    &mut writer,
-                )?;
-                writer.commit()?;
-                Ok(())
-            };
-            run().map_err(map_err)
+            pqfile::simple::encrypt_file(
+                &self.pubkey_pem,
+                self.input_path.as_ref(),
+                self.output_path.as_ref(),
+            )
+            .map_err(map_err)
         })
     }
 
@@ -488,19 +463,13 @@ impl Task for DecryptFileTask {
 
     fn compute(&mut self) -> Result<Self::Output> {
         guarded(|| {
-            let run = || -> std::result::Result<(), pqfile::PqfileError> {
-                let mut reader = BufReader::new(File::open(&self.input_path)?);
-                let mut writer = AtomicFileWriter::new(self.output_path.as_ref())?;
-                pqfile::decrypt::decrypt_stream(
-                    &self.privkey_pem,
-                    &mut reader,
-                    &mut writer,
-                    self.passphrase.as_deref().map(|p| p.as_str()),
-                )?;
-                writer.commit()?;
-                Ok(())
-            };
-            run().map_err(map_err)
+            pqfile::simple::decrypt_file(
+                &self.privkey_pem,
+                self.input_path.as_ref(),
+                self.output_path.as_ref(),
+                self.passphrase.as_deref().map(|p| p.as_str()),
+            )
+            .map_err(map_err)
         })
     }
 

@@ -6,6 +6,7 @@
 //!
 //! The generated files are committed to the repository. The `compat` integration
 //! test suite decrypts each file on every CI push to catch silent regressions.
+#![allow(deprecated)] // covers the deprecated passphrase wrappers until 5.0
 
 use std::fs;
 use std::path::Path;

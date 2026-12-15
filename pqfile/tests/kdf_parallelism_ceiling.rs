@@ -2,6 +2,7 @@
 //! against a ceiling before the KDF runs, same as `m_kib`/`t_cost`. Before
 //! this fix, an attacker-controlled (and, at this point in decryption,
 //! unauthenticated) `p_cost` flowed straight into Argon2id with no bound.
+#![allow(deprecated)] // covers the deprecated passphrase wrappers until 5.0
 
 use pqfile::decrypt::decrypt_stream_passphrase;
 use pqfile::encrypt::encrypt_stream_passphrase_with_params;

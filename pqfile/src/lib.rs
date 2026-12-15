@@ -101,7 +101,16 @@ pub mod keygen;
 pub mod fsutil;
 pub(crate) mod kem_backend;
 pub(crate) mod passphrase;
+pub(crate) mod privkey;
+
 pub(crate) mod progress;
+/// One-call byte/file encrypt and decrypt helpers (the operations the
+/// language bindings expose): see [`simple`].
+pub mod simple;
+
+/// Second factors (keyfile, FIDO2, WebAuthn PRF) for the v10
+/// passphrase-only format: see [`second_factor::SecondFactor`].
+pub mod second_factor;
 pub(crate) mod secret;
 pub(crate) mod secret_pem;
 pub(crate) mod xwing;
@@ -214,4 +223,16 @@ pub use keys::{PqfPrivateKey, PqfPublicKey, PqfSigningKey, PqfVerifyingKey};
 #[cfg(not(target_arch = "wasm32"))]
 pub use passphrase::{calibrate, CalibrationResult};
 pub use reader::{PqfInfo, PqfReader};
+pub use second_factor::SecondFactor;
+
+/// Default Argon2id memory cost (KiB) for passphrase encryption, and the
+/// default decrypt-side memory ceiling. Pass to
+/// [`encrypt::encrypt_stream_passphrase_with_factor`] /
+/// [`decrypt::decrypt_stream_passphrase_with_factor`] for default behavior.
+pub const KDF_DEFAULT_M_KIB: u32 = passphrase::ARGON2_M_COST;
+/// Default Argon2id time cost (iterations), and the default decrypt-side
+/// time ceiling.
+pub const KDF_DEFAULT_T_COST: u32 = passphrase::ARGON2_T_COST;
+/// Default Argon2id parallelism (lanes) for passphrase encryption.
+pub const KDF_DEFAULT_P_COST: u32 = passphrase::ARGON2_P_COST;
 pub use writer::PqfWriter;

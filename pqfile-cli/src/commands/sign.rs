@@ -11,7 +11,7 @@ use pqfile::{format, keygen, sign, signcrypt};
 use crate::commands::cert::{resolve_cert, resolve_single_recipient};
 use crate::io_util::{
     emit_decrypt_verified_status, open_reader, resolve_decrypt_out_path,
-    resolve_pqf_sibling_out_path, AtomicOutput, CliOutput,
+    resolve_pqf_sibling_out_path, AtomicFileWriter, CliOutput,
 };
 use crate::json_util::{json_object, kv_str};
 use crate::prompts::{maybe_prompt_passphrase, prompt_new_passphrase};
@@ -184,7 +184,7 @@ pub(crate) fn run_signcrypt(
     let out_path = resolve_pqf_sibling_out_path(&input, output, force)?;
 
     let mut file = std::io::BufReader::new(std::fs::File::open(&input)?);
-    let mut writer = AtomicOutput::new(&out_path)?;
+    let mut writer = AtomicFileWriter::new(&out_path)?;
     signcrypt::signcrypt(
         &sk_pem,
         &pubkey_pem,
@@ -241,7 +241,7 @@ pub(crate) fn run_signdecrypt(
     if to_stdout {
         // Buffer the entire plaintext before writing to stdout so that the ML-DSA
         // signature can be fully verified before any bytes reach the consumer.
-        // The AtomicOutput approach used for file output cannot retract bytes already
+        // The AtomicFileWriter approach used for file output cannot retract bytes already
         // written to stdout, so buffering is the only safe option here.
         let mut buf = zeroize::Zeroizing::new(Vec::new());
         signcrypt::signdecrypt(&privkey_pem, &vk_pem, reader, &mut *buf, pp_str)?;

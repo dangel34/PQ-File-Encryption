@@ -22,6 +22,20 @@ enum KeyAction {
     Renew(usize),
 }
 
+/// Keys tab state: the saved key list (native) or saved public keys (web).
+#[derive(Default)]
+pub(crate) struct KeysState {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) entries: Vec<crate::types::KeyEntry>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) filter: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) sort: crate::types::KeySortOrder,
+    /// WASM-only: public keys persisted via localStorage. Each entry is (label, pem).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) wasm_saved_pubkeys: Vec<(String, String)>,
+}
+
 impl PqfileApp {
     pub(crate) fn show_keys(&mut self, ui: &mut egui::Ui, dark: bool) {
         if tab_heading_help(ui, "Key Management", dark) {
@@ -80,7 +94,7 @@ impl PqfileApp {
         ui.add_space(6.0);
 
         card(ui, c_card(dark), c_surface1(dark), |ui| {
-            if self.wasm_saved_pubkeys.is_empty() {
+            if self.keys.wasm_saved_pubkeys.is_empty() {
                 ui.label(
                     RichText::new(
                         "No saved keys yet. Use the ☆ Remember button in the Encrypt tab \
@@ -92,7 +106,7 @@ impl PqfileApp {
             } else {
                 let mut forget_idx: Option<usize> = None;
                 let mut use_idx: Option<usize> = None;
-                for (i, (label, _pem)) in self.wasm_saved_pubkeys.iter().enumerate() {
+                for (i, (label, _pem)) in self.keys.wasm_saved_pubkeys.iter().enumerate() {
                     if i > 0 {
                         ui.separator();
                     }
@@ -132,15 +146,15 @@ impl PqfileApp {
                     });
                 }
                 if let Some(i) = forget_idx {
-                    self.wasm_saved_pubkeys.remove(i);
+                    self.keys.wasm_saved_pubkeys.remove(i);
                 }
                 if let Some(i) = use_idx {
-                    if let Some((label, pem)) = self.wasm_saved_pubkeys.get(i) {
+                    if let Some((label, pem)) = self.keys.wasm_saved_pubkeys.get(i) {
                         let label = label.clone();
                         let pem = pem.clone();
                         let variant_name = crate::types::pem_variant_name(&pem);
-                        if !self.encrypt_recipients.iter().any(|r| r.pem == pem) {
-                            self.encrypt_recipients.push(RecipientEntry {
+                        if !self.encrypt.recipients.iter().any(|r| r.pem == pem) {
+                            self.encrypt.recipients.push(RecipientEntry {
                                 name: label,
                                 pem,
                                 variant_name,
@@ -164,33 +178,33 @@ impl PqfileApp {
 
         // Search + sort row - only worth showing once there's more than a
         // couple of keys to scan through.
-        if self.keys.len() > 2 {
+        if self.keys.entries.len() > 2 {
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.keys_filter)
+                    egui::TextEdit::singleline(&mut self.keys.filter)
                         .hint_text("Filter by name or fingerprint\u{2026}")
                         .desired_width(220.0),
                 );
                 ui.add_space(8.0);
                 egui::ComboBox::from_id_salt("keys_sort_order")
-                    .selected_text(match self.keys_sort {
+                    .selected_text(match self.keys.sort {
                         KeySortOrder::NameAsc => "Name (A-Z)",
                         KeySortOrder::NameDesc => "Name (Z-A)",
                         KeySortOrder::ExpirySoonest => "Expiry (soonest)",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
-                            &mut self.keys_sort,
+                            &mut self.keys.sort,
                             KeySortOrder::NameAsc,
                             "Name (A-Z)",
                         );
                         ui.selectable_value(
-                            &mut self.keys_sort,
+                            &mut self.keys.sort,
                             KeySortOrder::NameDesc,
                             "Name (Z-A)",
                         );
                         ui.selectable_value(
-                            &mut self.keys_sort,
+                            &mut self.keys.sort,
                             KeySortOrder::ExpirySoonest,
                             "Expiry (soonest)",
                         );
@@ -201,9 +215,10 @@ impl PqfileApp {
 
         // Read each key's expiry once up front (needed for both the sort and
         // the row itself), then filter/sort by *original* index so the
-        // actions below (which index into `self.keys` directly) stay correct.
+        // actions below (which index into `self.keys.entries` directly) stay correct.
         let mut rows: Vec<(usize, Option<String>)> = self
             .keys
+            .entries
             .iter()
             .enumerate()
             .map(|(i, entry)| {
@@ -214,31 +229,31 @@ impl PqfileApp {
                 (i, expiry)
             })
             .filter(|(i, _)| {
-                if self.keys_filter.is_empty() {
+                if self.keys.filter.is_empty() {
                     return true;
                 }
-                let needle = self.keys_filter.to_lowercase();
-                let entry = &self.keys[*i];
+                let needle = self.keys.filter.to_lowercase();
+                let entry = &self.keys.entries[*i];
                 entry.label.to_lowercase().contains(&needle)
                     || entry.fingerprint.to_lowercase().contains(&needle)
             })
             .collect();
 
-        match self.keys_sort {
+        match self.keys.sort {
             KeySortOrder::NameAsc => {
                 rows.sort_by(|a, b| {
-                    self.keys[a.0]
+                    self.keys.entries[a.0]
                         .label
                         .to_lowercase()
-                        .cmp(&self.keys[b.0].label.to_lowercase())
+                        .cmp(&self.keys.entries[b.0].label.to_lowercase())
                 });
             }
             KeySortOrder::NameDesc => {
                 rows.sort_by(|a, b| {
-                    self.keys[b.0]
+                    self.keys.entries[b.0]
                         .label
                         .to_lowercase()
-                        .cmp(&self.keys[a.0].label.to_lowercase())
+                        .cmp(&self.keys.entries[a.0].label.to_lowercase())
                 });
             }
             KeySortOrder::ExpirySoonest => {
@@ -252,7 +267,7 @@ impl PqfileApp {
         }
 
         card(ui, c_card(dark), c_surface1(dark), |ui| {
-            if self.keys.is_empty() {
+            if self.keys.entries.is_empty() {
                 ui.label(
                     RichText::new("No keys remembered yet. Import a key pair to get started.")
                         .size(13.0)
@@ -268,7 +283,7 @@ impl PqfileApp {
                 let n = rows.len();
                 for (row_pos, (i, expiry)) in rows.iter().enumerate() {
                     ui.add_space(if row_pos == 0 { 0.0 } else { 10.0 });
-                    let entry = &self.keys[*i];
+                    let entry = &self.keys.entries[*i];
                     let row_action = key_entry_row(ui, *i, entry, expiry.as_deref(), dark);
                     if action.is_none() {
                         action = row_action;
@@ -283,7 +298,7 @@ impl PqfileApp {
 
         match action {
             Some(KeyAction::Remove(i)) => {
-                self.keys.remove(i);
+                self.keys.entries.remove(i);
             }
             Some(KeyAction::LoadPub(i)) => self.apply_load_pub(i),
             Some(KeyAction::LoadPriv(i)) => self.apply_load_priv(i),
@@ -324,10 +339,10 @@ impl PqfileApp {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "Keys".to_owned());
-                        if !self.keys.iter().any(|k| k.pubkey_path == pub_path) {
+                        if !self.keys.entries.iter().any(|k| k.pubkey_path == pub_path) {
                             self.toasts
                                 .success(format!("Imported key pair \"{label}\"."));
-                            self.keys.push(KeyEntry {
+                            self.keys.entries.push(KeyEntry {
                                 label,
                                 pubkey_path: pub_path,
                                 privkey_path,
@@ -372,14 +387,14 @@ impl PqfileApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_load_pub(&mut self, i: usize) {
-        let path = self.keys[i].pubkey_path.clone();
+        let path = self.keys.entries[i].pubkey_path.clone();
         // Use the key's label as the recipient display name.
-        let label = self.keys[i].label.clone();
+        let label = self.keys.entries[i].label.clone();
         if let Ok(data) = std::fs::read(&path) {
             if let Ok(pem_str) = String::from_utf8(data) {
-                if !self.encrypt_recipients.iter().any(|r| r.pem == pem_str) {
+                if !self.encrypt.recipients.iter().any(|r| r.pem == pem_str) {
                     let variant_name = pem_variant_name(&pem_str);
-                    self.encrypt_recipients.push(RecipientEntry {
+                    self.encrypt.recipients.push(RecipientEntry {
                         name: label,
                         pem: pem_str,
                         variant_name,
@@ -397,20 +412,20 @@ impl PqfileApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_renew(&mut self, i: usize) {
         use crate::types::Tab;
-        self.keygen_hardware_label = renewed_label(&self.keys[i].label);
+        self.keygen.hardware_label = renewed_label(&self.keys.entries[i].label);
         self.tab = Tab::Keygen;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_load_priv(&mut self, i: usize) {
-        if let Some(path) = self.keys[i].privkey_path.clone() {
+        if let Some(path) = self.keys.entries[i].privkey_path.clone() {
             if let Ok(data) = std::fs::read(&path) {
-                self.decrypt_privkey.name = path
+                self.decrypt.privkey.name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "privkey.pem".to_owned());
-                self.decrypt_privkey.data = Some(data);
-                self.decrypt_privkey.path = Some(path);
+                self.decrypt.privkey.data = Some(data);
+                self.decrypt.privkey.path = Some(path);
                 self.tab = Tab::Decrypt;
             }
         }

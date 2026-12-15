@@ -1,7 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use rayon::ThreadPoolBuilder;
 
@@ -83,15 +83,207 @@ struct Cli {
     command: Command,
 }
 
+// ── Argument groups shared by several subcommands ─────────────────────────────
+//
+// Each group is flattened into the subcommands that use it, so a flag's
+// help text and constraints live in exactly one place. `conflicts_with` /
+// `requires` refer to arg ids, which stay valid across flattened structs
+// (e.g. `decrypt --resume` conflicting with `passphrase_v10` below); the
+// `cli_tests` module runs clap's `debug_assert` to catch a dangling id.
+
+/// How `decrypt` and `check` unlock a file: a private key, a v10 passphrase
+/// (optionally with a keyfile or FIDO2 second factor), stealth mode, or a
+/// drand time-lock.
+#[derive(Args)]
+struct UnlockArgs {
+    /// Private key file for decryption. Required unless --passphrase is set (v10 files).
+    #[arg(short = 'k', value_name = "PRIVKEY", conflicts_with = "passphrase_v10")]
+    key: Option<PathBuf>,
+    /// Use a passphrase instead of a private key (v10 passphrase-only files).
+    /// The passphrase is prompted interactively. Mutually exclusive with -k.
+    #[arg(long = "passphrase", default_value_t = false, conflicts_with = "key")]
+    passphrase_v10: bool,
+    /// Maximum Argon2id memory cost (KiB) accepted from a v10 file header (default: 65536 = 64 MiB).
+    /// Files whose m parameter exceeds this are rejected before the KDF runs.
+    #[arg(long, value_name = "KIB", default_value_t = 65536u32)]
+    max_kdf_mem: u32,
+    /// Maximum Argon2id time cost (iterations) accepted from a v10 file header (default: 3).
+    #[arg(long, value_name = "ITERS", default_value_t = 3u32)]
+    max_kdf_time: u32,
+    /// Keyfile used as a second factor at encryption time (v10 --passphrase files
+    /// encrypted with `encrypt --keyfile`). Must be the identical file content.
+    #[arg(long, value_name = "PATH", requires = "passphrase_v10")]
+    keyfile: Option<PathBuf>,
+    /// Enrollment file (from `pqfile fido2-enroll`) for a v10 file encrypted
+    /// with `encrypt --fido2`. Mutually exclusive with --keyfile.
+    #[cfg(feature = "fido2")]
+    #[arg(
+        long,
+        value_name = "ENROLLMENT_FILE",
+        requires = "passphrase_v10",
+        conflicts_with = "keyfile"
+    )]
+    fido2: Option<PathBuf>,
+    /// The file was written with `encrypt --stealth`. Requires -k (or a
+    /// config-file default key); mutually exclusive with --passphrase.
+    #[arg(long, default_value_t = false, conflicts_with = "passphrase_v10")]
+    stealth: bool,
+    /// The file was written with `encrypt --tlock-round`. Fetches the
+    /// target round's beacon signature over the network. No -k or
+    /// --passphrase needed; mutually exclusive with both.
+    #[cfg(feature = "tlock")]
+    #[arg(long, default_value_t = false, conflicts_with_all = ["key", "passphrase_v10", "stealth"])]
+    tlock: bool,
+    /// drand HTTP relay to fetch the beacon from (default: the chain's own
+    /// default relay, resolved from the file header).
+    #[cfg(feature = "tlock")]
+    #[arg(long, value_name = "URL", requires = "tlock")]
+    tlock_url: Option<String>,
+}
+
+impl UnlockArgs {
+    #[cfg(feature = "fido2")]
+    fn fido2(&mut self) -> Option<PathBuf> {
+        self.fido2.take()
+    }
+    #[cfg(not(feature = "fido2"))]
+    fn fido2(&mut self) -> Option<PathBuf> {
+        None
+    }
+    #[cfg(feature = "tlock")]
+    fn tlock(&mut self) -> (bool, Option<String>) {
+        (self.tlock, self.tlock_url.take())
+    }
+    #[cfg(not(feature = "tlock"))]
+    fn tlock(&mut self) -> (bool, Option<String>) {
+        (false, None)
+    }
+}
+
+/// `--audit-log`/`--audit-key`/`--audit-recipient`, shared by `encrypt` and
+/// `decrypt`.
+#[cfg(feature = "audit")]
+#[derive(Args)]
+struct AuditArgs {
+    /// Append a signed, encrypted record of this operation to an audit
+    /// log. Falls back to the config file's `audit_log` default when
+    /// omitted. Must be set together with --audit-key and
+    /// --audit-recipient (all three, or none). Not supported with
+    /// `encrypt --recursive`: each file would re-prompt for the signing
+    /// key's passphrase, since a fresh operator key is resolved per event.
+    #[arg(long, value_name = "PATH")]
+    audit_log: Option<PathBuf>,
+    /// Your own signing key (ML-DSA or SLH-DSA), used to sign each
+    /// audit record so a verifier can tell it came from you. Falls back
+    /// to the config file's `audit_key` default.
+    #[arg(long, value_name = "SIGNING_KEY")]
+    audit_key: Option<PathBuf>,
+    /// The auditor's ML-KEM public key (or `pqf1…` recipient string);
+    /// each record is encrypted to this key, so only the auditor can
+    /// read the log's contents. Falls back to the config file's
+    /// `audit_recipient` default.
+    #[arg(long, value_name = "PUBKEY")]
+    audit_recipient: Option<String>,
+}
+
+/// Certificate checking for commands that accept a certificate PEM (from
+/// `issue-cert`) in place of a raw key.
+#[derive(Args)]
+struct CertCheckArgs {
+    /// CA verifying key to check a certificate against, when a certificate
+    /// PEM (produced by `issue-cert`) is given in place of a raw key. Not
+    /// needed for raw public keys or `pqf1…` recipient strings.
+    #[arg(long, value_name = "CA_VERIFYING_KEY")]
+    ca_key: Option<PathBuf>,
+    /// CA-signed revocation list to check a certificate against. Optional;
+    /// requires --ca-key, which verifies the list's own signature.
+    #[arg(long, value_name = "FILE", requires = "ca_key")]
+    revocations: Option<PathBuf>,
+}
+
+/// `-o`/`--force` for decrypt-shaped commands (decrypt, signdecrypt, unseal).
+#[derive(Args)]
+struct DecryptOutputArgs {
+    /// Write decrypted output to this path, or '-' for stdout. Defaults to
+    /// the input path with .pqf stripped (stdout when reading stdin).
+    #[arg(short = 'o', long, value_name = "FILE")]
+    output: Option<String>,
+    /// Overwrite an existing output file without prompting.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
+/// `-o`/`--force` for commands that write a sibling `<input>.pqf` file
+/// (signcrypt, seal).
+#[derive(Args)]
+struct PqfOutputArgs {
+    /// Output path. Defaults to <input>.pqf.
+    #[arg(short = 'o', long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    /// Overwrite an existing output file without prompting.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
+/// `--force` for commands that write a single output file.
+#[derive(Args)]
+struct ForceArg {
+    /// Overwrite an existing output file without prompting.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
+/// `--force` for commands that write a key pair.
+#[derive(Args)]
+struct KeyForceArg {
+    /// Overwrite existing key files without prompting.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
+/// `--hardware`/`--label` for `keygen` and `sign-keygen`. Both subcommands
+/// also have `--passphrase`, which --hardware conflicts with.
+#[derive(Args)]
+struct HardwareKeyArgs {
+    /// Store the private key in the OS credential store (hardware-backed).
+    /// The seed never touches disk; only a reference stub is written.
+    /// Cannot be combined with --passphrase.
+    #[arg(long, default_value_t = false, conflicts_with = "passphrase")]
+    hardware: bool,
+    /// Human-readable label for the hardware key (required with --hardware).
+    #[arg(long, value_name = "LABEL", requires = "hardware")]
+    label: Option<String>,
+}
+
+/// Arguments shared by the header-rewriting commands `rekey` and
+/// `add-recipient`, which default to rewriting the input in place.
+#[derive(Args)]
+struct HeaderRewriteArgs {
+    /// Private key of an existing recipient, used to recover the session key.
+    #[arg(short = 'k', value_name = "PRIVKEY")]
+    key: PathBuf,
+    /// New recipient public key.
+    #[arg(short = 'r', value_name = "PUBKEY")]
+    recipient: PathBuf,
+    /// Encrypted .pqf file to rewrite, or '-' to read from stdin.
+    input: String,
+    /// Output path for the rewritten file, or '-' for stdout. Defaults to overwriting the input.
+    #[arg(short = 'o', long, value_name = "FILE")]
+    output: Option<String>,
+    /// Overwrite an existing output file without prompting. Note: the default output path
+    /// is the input file itself, so the input is overwritten in place unless -o is given.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Generate a new ML-KEM, X-Wing, or hybrid X25519+ML-KEM key pair.
     Keygen {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
-        /// Overwrite existing key files without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: KeyForceArg,
         /// Protect the private key with a passphrase (prompted interactively).
         /// Cannot be combined with --hardware.
         #[arg(long, default_value_t = false)]
@@ -108,17 +300,12 @@ enum Command {
         /// age1pq1 recipients). Recommended when you want a classical fallback.
         #[arg(long, default_value_t = false, conflicts_with = "level")]
         xwing: bool,
-        /// Store the private key in the OS credential store (hardware-backed).
-        /// The seed never touches disk; only a reference stub is written.
-        #[arg(long, default_value_t = false)]
-        hardware: bool,
-        /// Human-readable label for the hardware key (required with --hardware).
-        #[arg(long, value_name = "LABEL")]
-        label: Option<String>,
+        #[command(flatten)]
+        hw: HardwareKeyArgs,
         /// Embed an expiry date comment in the PEM files (format: YYYY-MM-DD).
         /// Purely informational; pqfile checks and displays expiry but does not
         /// enforce it cryptographically. Cannot be combined with --hardware.
-        #[arg(long, value_name = "DATE")]
+        #[arg(long, value_name = "DATE", conflicts_with = "hardware")]
         expiry: Option<String>,
         /// Print the recipient string as a scannable QR code (terminal unicode).
         /// ML-KEM-1024 and hybrid keys produce dense codes; a larger terminal
@@ -132,15 +319,8 @@ enum Command {
         /// Repeat -r for multiple recipients (v4 format). Mutually exclusive with --passphrase.
         #[arg(short = 'r', value_name = "PUBKEY", action = clap::ArgAction::Append, conflicts_with = "passphrase_only")]
         recipients: Vec<String>,
-        /// CA verifying key to check any certificate passed via -r against.
-        /// Required only when one or more -r arguments is a certificate PEM
-        /// (produced by `issue-cert`) rather than a raw public key.
-        #[arg(long, value_name = "CA_VERIFYING_KEY")]
-        ca_key: Option<PathBuf>,
-        /// CA-signed revocation list to check any certificate passed via -r against.
-        /// Optional; -r certificates are accepted even without a matching entry when omitted.
-        #[arg(long, value_name = "FILE")]
-        revocations: Option<PathBuf>,
+        #[command(flatten)]
+        cert: CertCheckArgs,
         /// Encrypt without a key pair: derive the session key directly from a passphrase (v10 format).
         /// The passphrase is prompted interactively. Mutually exclusive with -r.
         #[arg(
@@ -155,12 +335,15 @@ enum Command {
         /// Defaults to <input>.pqf. Ignored in --recursive mode.
         #[arg(short = 'o', long, value_name = "FILE")]
         output: Option<String>,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
         /// Encrypt every file in a directory tree. INPUT must be a directory.
         /// Each file is written alongside the original as `<file>.pqf`.
         #[arg(long, default_value_t = false)]
+        #[cfg_attr(
+            feature = "audit",
+            arg(conflicts_with_all = ["audit_log", "audit_key", "audit_recipient"])
+        )]
         recursive: bool,
         /// Chunk size in bytes for streaming encryption (default: 0 = auto-tune).
         /// 0 = pick automatically: 16 KiB for files <1 MiB, 256 KiB for files >256 MiB, 64 KiB otherwise.
@@ -278,85 +461,21 @@ enum Command {
         #[cfg(feature = "fec")]
         #[arg(long, default_value_t = false, conflicts_with = "recursive")]
         fec: bool,
-        /// Append a signed, encrypted record of this operation to an audit
-        /// log. Falls back to the config file's `audit_log` default when
-        /// omitted. Must be set together with --audit-key and
-        /// --audit-recipient (all three, or none). Not supported with
-        /// --recursive: each file would re-prompt for the signing key's
-        /// passphrase, since a fresh operator key is resolved per event.
         #[cfg(feature = "audit")]
-        #[arg(long, value_name = "PATH", conflicts_with = "recursive")]
-        audit_log: Option<PathBuf>,
-        /// Your own signing key (ML-DSA or SLH-DSA), used to sign each
-        /// audit record so a verifier can tell it came from you. Falls back
-        /// to the config file's `audit_key` default.
-        #[cfg(feature = "audit")]
-        #[arg(long, value_name = "SIGNING_KEY", conflicts_with = "recursive")]
-        audit_key: Option<PathBuf>,
-        /// The auditor's ML-KEM public key (or `pqf1…` recipient string);
-        /// each record is encrypted to this key, so only the auditor can
-        /// read the log's contents. Falls back to the config file's
-        /// `audit_recipient` default.
-        #[cfg(feature = "audit")]
-        #[arg(long, value_name = "PUBKEY", conflicts_with = "recursive")]
-        audit_recipient: Option<String>,
+        #[command(flatten)]
+        audit: AuditArgs,
     },
     /// Decrypt a file produced by `encrypt`.
     Decrypt {
-        /// Private key file for decryption. Required unless --passphrase is set (v10 files).
-        #[arg(short = 'k', value_name = "PRIVKEY", conflicts_with = "passphrase_v10")]
-        key: Option<PathBuf>,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Encrypted .pqf file to decrypt, or '-' to read from stdin.
         input: String,
-        /// Write decrypted output to this path, or '-' for stdout. Defaults to stripping .pqf.
-        #[arg(short = 'o', long, value_name = "FILE")]
-        output: Option<String>,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        out: DecryptOutputArgs,
         /// Decrypt chunks in parallel using rayon (only effective for v3/v5 format files).
         #[arg(long, default_value_t = false)]
         parallel: bool,
-        /// Decrypt a v10 passphrase-only file. The passphrase is prompted interactively.
-        /// Mutually exclusive with -k.
-        #[arg(long = "passphrase", default_value_t = false, conflicts_with = "key")]
-        passphrase_v10: bool,
-        /// Maximum Argon2id memory cost (KiB) accepted from a v10 file header (default: 65536 = 64 MiB).
-        /// Files whose m parameter exceeds this are rejected before the KDF runs.
-        #[arg(long, value_name = "KIB", default_value_t = 65536u32)]
-        max_kdf_mem: u32,
-        /// Maximum Argon2id time cost (iterations) accepted from a v10 file header (default: 3).
-        #[arg(long, value_name = "ITERS", default_value_t = 3u32)]
-        max_kdf_time: u32,
-        /// Keyfile used as a second factor at encryption time (v10 --passphrase files
-        /// encrypted with `encrypt --keyfile`). Must be the identical file content.
-        #[arg(long, value_name = "PATH", requires = "passphrase_v10")]
-        keyfile: Option<PathBuf>,
-        /// Enrollment file (from `pqfile fido2-enroll`) for a v10 file encrypted
-        /// with `encrypt --fido2`. Mutually exclusive with --keyfile.
-        #[cfg(feature = "fido2")]
-        #[arg(
-            long,
-            value_name = "ENROLLMENT_FILE",
-            requires = "passphrase_v10",
-            conflicts_with = "keyfile"
-        )]
-        fido2: Option<PathBuf>,
-        /// Decrypt a file written with `encrypt --stealth`. Requires -k;
-        /// mutually exclusive with --passphrase.
-        #[arg(long, default_value_t = false)]
-        stealth: bool,
-        /// Decrypt a file written with `encrypt --tlock-round`. Fetches the
-        /// target round's beacon signature over the network. No -k or
-        /// --passphrase needed; mutually exclusive with both.
-        #[cfg(feature = "tlock")]
-        #[arg(long, default_value_t = false, conflicts_with_all = ["key", "passphrase_v10", "stealth"])]
-        tlock: bool,
-        /// drand HTTP relay to fetch the beacon from (default: the chain's own
-        /// default relay, resolved from the file header).
-        #[cfg(feature = "tlock")]
-        #[arg(long, value_name = "URL", requires = "tlock")]
-        tlock_url: Option<String>,
         /// Resume an interrupted decryption instead of restarting from byte
         /// zero: an existing partial output is truncated to its last whole
         /// authenticated chunk and decryption continues from there via
@@ -383,21 +502,9 @@ enum Command {
         #[cfg(feature = "fec")]
         #[arg(long, default_value_t = false, conflicts_with = "resume")]
         fec: bool,
-        /// Append a signed, encrypted record of this operation to an audit
-        /// log. See `encrypt --audit-log`'s help for the full explanation;
-        /// must be set together with --audit-key and --audit-recipient.
         #[cfg(feature = "audit")]
-        #[arg(long, value_name = "PATH")]
-        audit_log: Option<PathBuf>,
-        /// Your own signing key (ML-DSA or SLH-DSA), used to sign each
-        /// audit record.
-        #[cfg(feature = "audit")]
-        #[arg(long, value_name = "SIGNING_KEY")]
-        audit_key: Option<PathBuf>,
-        /// The auditor's ML-KEM public key (or `pqf1…` recipient string).
-        #[cfg(feature = "audit")]
-        #[arg(long, value_name = "PUBKEY")]
-        audit_recipient: Option<String>,
+        #[command(flatten)]
+        audit: AuditArgs,
     },
     /// Verify that a .pqf file authenticates end-to-end without writing any plaintext.
     ///
@@ -406,53 +513,13 @@ enum Command {
     /// decrypt, but no plaintext is written anywhere. Useful for validating backups
     /// and testing keys without producing a cleartext copy.
     Check {
-        /// Private key file for decryption. Required unless --passphrase is set (v10 files).
-        #[arg(short = 'k', value_name = "PRIVKEY", conflicts_with = "passphrase_v10")]
-        key: Option<PathBuf>,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Encrypted .pqf file to check, or '-' to read from stdin.
         input: String,
         /// Check chunks in parallel using rayon (only effective for v3/v5 format files).
         #[arg(long, default_value_t = false)]
         parallel: bool,
-        /// Check a v10 passphrase-only file. The passphrase is prompted interactively.
-        /// Mutually exclusive with -k.
-        #[arg(long = "passphrase", default_value_t = false, conflicts_with = "key")]
-        passphrase_v10: bool,
-        /// Maximum Argon2id memory cost (KiB) accepted from a v10 file header (default: 65536 = 64 MiB).
-        #[arg(long, value_name = "KIB", default_value_t = 65536u32)]
-        max_kdf_mem: u32,
-        /// Maximum Argon2id time cost (iterations) accepted from a v10 file header (default: 3).
-        #[arg(long, value_name = "ITERS", default_value_t = 3u32)]
-        max_kdf_time: u32,
-        /// Keyfile used as a second factor at encryption time (v10 --passphrase files
-        /// encrypted with `encrypt --keyfile`). Must be the identical file content.
-        #[arg(long, value_name = "PATH", requires = "passphrase_v10")]
-        keyfile: Option<PathBuf>,
-        /// Enrollment file (from `pqfile fido2-enroll`) for a v10 file encrypted
-        /// with `encrypt --fido2`. Mutually exclusive with --keyfile.
-        #[cfg(feature = "fido2")]
-        #[arg(
-            long,
-            value_name = "ENROLLMENT_FILE",
-            requires = "passphrase_v10",
-            conflicts_with = "keyfile"
-        )]
-        fido2: Option<PathBuf>,
-        /// Check a file written with `encrypt --stealth`. Requires -k; mutually
-        /// exclusive with --passphrase.
-        #[arg(long, default_value_t = false, conflicts_with = "passphrase_v10")]
-        stealth: bool,
-        /// Check a file written with `encrypt --tlock-round`. Fetches the
-        /// target round's beacon signature over the network. No -k or
-        /// --passphrase needed; mutually exclusive with both.
-        #[cfg(feature = "tlock")]
-        #[arg(long, default_value_t = false, conflicts_with_all = ["key", "passphrase_v10", "stealth"])]
-        tlock: bool,
-        /// drand HTTP relay to fetch the beacon from (default: the chain's own
-        /// default relay, resolved from the file header).
-        #[cfg(feature = "tlock")]
-        #[arg(long, value_name = "URL", requires = "tlock")]
-        tlock_url: Option<String>,
         /// Repair bit rot using a Reed-Solomon sidecar written by
         /// `encrypt --fec` (`<input>.fec`), before running the normal
         /// authenticated check. An uncorrectable block is passed through
@@ -608,19 +675,14 @@ enum Command {
         /// Directory to write sign_pubkey.pem and sign_privkey.pem.
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
-        /// Overwrite existing key files without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: KeyForceArg,
         /// Protect the signing private key with a passphrase (prompted interactively).
         /// Cannot be combined with --hardware.
         #[arg(long, default_value_t = false)]
         passphrase: bool,
-        /// Store the signing key in the OS credential store (hardware-backed).
-        #[arg(long, default_value_t = false)]
-        hardware: bool,
-        /// Human-readable label for the hardware key (required with --hardware).
-        #[arg(long, value_name = "LABEL")]
-        label: Option<String>,
+        #[command(flatten)]
+        hw: HardwareKeyArgs,
         /// Signature algorithm. SLH-DSA is hash-based: slower signing and larger
         /// signatures (35 KB vs 3.3 KB), but rests on more conservative security
         /// assumptions; suited to long-lived signatures.
@@ -650,12 +712,8 @@ enum Command {
         /// produced by `issue-cert` (requires --ca-key).
         #[arg(short = 'k', value_name = "VERIFYING_KEY")]
         key: PathBuf,
-        /// CA verifying key to check -k against, if -k is a certificate PEM.
-        #[arg(long, value_name = "CA_VERIFYING_KEY")]
-        ca_key: Option<PathBuf>,
-        /// CA-signed revocation list to check a -k certificate against. Optional.
-        #[arg(long, value_name = "FILE")]
-        revocations: Option<PathBuf>,
+        #[command(flatten)]
+        cert: CertCheckArgs,
         /// Detached signature file (.sig).
         #[arg(short = 's', value_name = "SIG")]
         sig: PathBuf,
@@ -677,33 +735,24 @@ enum Command {
     ///
     /// Reads the file encrypted to the old key and produces a v4 file decryptable by the new key.
     /// Only works for files using the default chunk size (65536 bytes).
-    Rekey {
-        /// Old private key used to decrypt the existing file.
-        #[arg(short = 'k', value_name = "PRIVKEY")]
-        key: PathBuf,
-        /// New recipient public key.
-        #[arg(short = 'r', value_name = "PUBKEY")]
-        recipient: PathBuf,
-        /// Encrypted .pqf file to rekey, or '-' to read from stdin.
-        input: String,
-        /// Output path for the rekeyed file, or '-' for stdout. Defaults to overwriting the input.
-        #[arg(short = 'o', long, value_name = "FILE")]
-        output: Option<String>,
-        /// Overwrite an existing output file without prompting. Note: the default output path
-        /// is the input file itself, so rekey overwrites the input in place unless -o is given.
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-    /// Batch-rekey every .pqf file under a directory tree to a new recipient.
     ///
-    /// A thin wrapper around `rekey`: walks the tree and rewrites each v3/v5
-    /// .pqf file in place, in the same default-chunk-size restriction rekey
-    /// itself has. Distinct from `archive --recursive`, which packs a tree
-    /// into one .pqfa rather than rotating keys across many independent
-    /// .pqf files. Non-.pqf files are left untouched; a .pqf file rekey
-    /// cannot handle (e.g. multi-recipient v4/v7-v9, v6 compressed, v10
-    /// passphrase-only, a non-default chunk size) is reported as failed
-    /// rather than silently skipped.
+    /// With --recursive, INPUT is a directory: every .pqf file under it is
+    /// rekeyed in place, with the same default-chunk-size restriction. Non-.pqf
+    /// files are left untouched; a .pqf file rekey cannot handle (e.g.
+    /// multi-recipient v4/v7-v9, v6 compressed, v10 passphrase-only, a
+    /// non-default chunk size) is reported as failed rather than silently
+    /// skipped, and the other files are still rekeyed. Distinct from
+    /// `archive --recursive`, which packs a tree into one archive.
+    Rekey {
+        #[command(flatten)]
+        args: HeaderRewriteArgs,
+        /// Treat INPUT as a directory and rekey every .pqf file under it
+        /// (recursively) in place. Not compatible with -o.
+        #[arg(long, default_value_t = false, conflicts_with = "output")]
+        recursive: bool,
+    },
+    /// Deprecated alias for `rekey --recursive`; removed in 5.0.
+    #[command(hide = true)]
     Rotate {
         /// Old private key used to decrypt each existing file.
         #[arg(long, value_name = "PRIVKEY")]
@@ -726,22 +775,8 @@ enum Command {
     /// re-encrypt with --anonymous-recipients to restore full shuffle anonymity.
     #[command(name = "add-recipient")]
     AddRecipient {
-        /// Private key of an existing recipient, used to recover the session key.
-        #[arg(short = 'k', value_name = "PRIVKEY")]
-        key: PathBuf,
-        /// New recipient's public key to add.
-        #[arg(short = 'r', value_name = "PUBKEY")]
-        recipient: PathBuf,
-        /// Encrypted .pqf file to add a recipient to, or '-' to read from stdin.
-        input: String,
-        /// Output path for the updated file, or '-' for stdout. Defaults to overwriting the input.
-        #[arg(short = 'o', long, value_name = "FILE")]
-        output: Option<String>,
-        /// Overwrite an existing output file without prompting. Note: the default output path
-        /// is the input file itself, so add-recipient overwrites the input in place unless -o
-        /// is given.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        args: HeaderRewriteArgs,
     },
     /// Pack multiple files into a single encrypted archive (.pqf).
     ///
@@ -804,20 +839,12 @@ enum Command {
         /// by `issue-cert` (requires --ca-key).
         #[arg(short = 'r', value_name = "PUBKEY")]
         recipient: PathBuf,
-        /// CA verifying key to check -r against, if -r is a certificate PEM.
-        #[arg(long, value_name = "CA_VERIFYING_KEY")]
-        ca_key: Option<PathBuf>,
-        /// CA-signed revocation list to check a -r certificate against. Optional.
-        #[arg(long, value_name = "FILE")]
-        revocations: Option<PathBuf>,
+        #[command(flatten)]
+        cert: CertCheckArgs,
         /// File to sign and encrypt.
         input: PathBuf,
-        /// Output path. Defaults to <input>.pqf.
-        #[arg(short = 'o', long, value_name = "FILE")]
-        output: Option<PathBuf>,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        out: PqfOutputArgs,
     },
     /// Decrypt and verify a signcrypted file.
     ///
@@ -832,20 +859,12 @@ enum Command {
         /// certificate PEM produced by `issue-cert` (requires --ca-key).
         #[arg(short = 'v', value_name = "VERIFYING_KEY")]
         verifying_key: PathBuf,
-        /// CA verifying key to check -v against, if -v is a certificate PEM.
-        #[arg(long, value_name = "CA_VERIFYING_KEY")]
-        ca_key: Option<PathBuf>,
-        /// CA-signed revocation list to check a -v certificate against. Optional.
-        #[arg(long, value_name = "FILE")]
-        revocations: Option<PathBuf>,
+        #[command(flatten)]
+        cert: CertCheckArgs,
         /// Signcrypted .pqf file to decrypt, or '-' to read from stdin.
         input: String,
-        /// Output path. Defaults to stripping .pqf from input.
-        #[arg(short = 'o', long, value_name = "FILE")]
-        output: Option<String>,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        out: DecryptOutputArgs,
     },
     /// Generate an X25519 identity key pair for sealed-sender authentication.
     ///
@@ -856,9 +875,8 @@ enum Command {
         /// Directory to write identity_pubkey.pem and identity_privkey.pem.
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
-        /// Overwrite existing key files without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: KeyForceArg,
         /// Protect the identity private key with a passphrase (prompted interactively).
         #[arg(long, default_value_t = false)]
         passphrase: bool,
@@ -884,20 +902,12 @@ enum Command {
         /// produced by `issue-cert` (requires --ca-key).
         #[arg(short = 'r', value_name = "PUBKEY")]
         recipient: PathBuf,
-        /// CA verifying key to check -r against, if -r is a certificate PEM.
-        #[arg(long, value_name = "CA_VERIFYING_KEY")]
-        ca_key: Option<PathBuf>,
-        /// CA-signed revocation list to check a -r certificate against. Optional.
-        #[arg(long, value_name = "FILE")]
-        revocations: Option<PathBuf>,
+        #[command(flatten)]
+        cert: CertCheckArgs,
         /// File to seal and encrypt.
         input: PathBuf,
-        /// Output path. Defaults to <input>.pqf.
-        #[arg(short = 'o', long, value_name = "FILE")]
-        output: Option<PathBuf>,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        out: PqfOutputArgs,
     },
     /// Decrypt and verify a sealed-sender file.
     ///
@@ -916,12 +926,8 @@ enum Command {
         sender_identity: PathBuf,
         /// Sealed-sender .pqf file to decrypt, or '-' to read from stdin.
         input: String,
-        /// Output path. Defaults to stripping .pqf from input.
-        #[arg(short = 'o', long, value_name = "FILE")]
-        output: Option<String>,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        out: DecryptOutputArgs,
     },
     /// Split a private key into M-of-N Shamir shares.
     ///
@@ -975,9 +981,8 @@ enum Command {
         /// Directory to write the reconstructed privkey.pem and pubkey.pem.
         #[arg(long, value_name = "DIR", default_value = ".")]
         out: PathBuf,
-        /// Overwrite existing key files without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: KeyForceArg,
     },
 
     /// Inspect a key file or .pqf file and report a structured health summary.
@@ -986,8 +991,9 @@ enum Command {
     /// parameter detection (p=1 vs p=4), hardware stub validity, and revocation
     /// sidecar presence.
     ///
-    /// For .pqf files: reports the format version, KEM variant(s), and whether
-    /// the header passes sanity checks, without decrypting the payload.
+    /// For .pqf files: prints exactly what `inspect` prints (format version,
+    /// KEM variant(s), and the other header fields), without decrypting the
+    /// payload.
     Doctor {
         /// Path to a private key file (.pem) or an encrypted file (.pqf) to inspect.
         /// Not used with --calibrate.
@@ -1047,9 +1053,8 @@ enum Command {
         /// Output directory for pubkey.pem and privkey.pem.
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
-        /// Overwrite existing key files without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: KeyForceArg,
         /// Protect the output private key with a passphrase (prompted interactively).
         #[arg(long, default_value_t = false)]
         passphrase: bool,
@@ -1072,9 +1077,8 @@ enum Command {
         /// Where to write the identity file, or `-` for standard output.
         #[arg(long, short, value_name = "FILE")]
         output: PathBuf,
-        /// Overwrite the output file if it exists.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
     },
 
     /// Issue a certificate: a CA signing key attests to a subject public key's
@@ -1111,9 +1115,8 @@ enum Command {
         /// Output path for the certificate PEM.
         #[arg(short = 'o', long, value_name = "FILE")]
         output: PathBuf,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
     },
 
     /// Verify a certificate against a CA verifying key and print its contents.
@@ -1150,9 +1153,8 @@ enum Command {
         /// Output path for the updated revocation list.
         #[arg(short = 'o', long, value_name = "FILE")]
         output: PathBuf,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
     },
 
     /// Hide a file inside a cover image's pixel data (steganographic backup).
@@ -1176,9 +1178,8 @@ enum Command {
         /// regardless of the cover image's original format.
         #[arg(short = 'o', long, value_name = "FILE.png")]
         output: PathBuf,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
     },
 
     /// Recover a file previously hidden with `bury`.
@@ -1194,9 +1195,8 @@ enum Command {
         /// Output path for the recovered file.
         #[arg(short = 'o', long, value_name = "FILE")]
         output: PathBuf,
-        /// Overwrite an existing output file without prompting.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
     },
 }
 
@@ -1222,9 +1222,8 @@ enum AgeCommand {
         /// ASCII-armor the output (`-----BEGIN AGE ENCRYPTED FILE-----`).
         #[arg(short = 'a', long, default_value_t = false)]
         armor: bool,
-        /// Overwrite an existing output file.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
     },
     /// Decrypt a `.age` file (binary or armored) with an X-Wing private key.
     Decrypt {
@@ -1237,9 +1236,8 @@ enum AgeCommand {
         /// Output path, or '-' for stdout. Defaults to stripping `.age`.
         #[arg(short = 'o', long, value_name = "FILE")]
         output: Option<String>,
-        /// Overwrite an existing output file.
-        #[arg(long, default_value_t = false)]
-        force: bool,
+        #[command(flatten)]
+        force: ForceArg,
     },
 }
 
@@ -1313,14 +1311,13 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
     match cli.command {
         Command::Keygen {
             out,
-            force,
+            force: KeyForceArg { force },
             passphrase,
             level,
             hybrid,
             xwing,
-            hardware,
+            hw: HardwareKeyArgs { hardware, label },
             qr,
-            label,
             expiry,
         } => {
             let level = if xwing {
@@ -1334,11 +1331,13 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         }
         Command::Encrypt {
             recipients,
-            ca_key,
-            revocations,
+            cert: CertCheckArgs {
+                ca_key,
+                revocations,
+            },
             input,
             output,
-            force,
+            force: ForceArg { force },
             recursive,
             chunk_size,
             compress,
@@ -1362,11 +1361,12 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             #[cfg(feature = "fec")]
             fec,
             #[cfg(feature = "audit")]
-            audit_log,
-            #[cfg(feature = "audit")]
-            audit_key,
-            #[cfg(feature = "audit")]
-            audit_recipient,
+                audit:
+                AuditArgs {
+                    audit_log,
+                    audit_key,
+                    audit_recipient,
+                },
         } => run_encrypt(
             recipients,
             ca_key,
@@ -1420,57 +1420,39 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             },
         ),
         Command::Decrypt {
-            key,
+            mut unlock,
             input,
-            output,
-            force,
+            out: DecryptOutputArgs { output, force },
             parallel,
-            passphrase_v10,
-            max_kdf_mem,
-            max_kdf_time,
-            keyfile,
-            #[cfg(feature = "fido2")]
-            fido2,
-            stealth,
-            #[cfg(feature = "tlock")]
-            tlock,
-            #[cfg(feature = "tlock")]
-            tlock_url,
             resume,
             #[cfg(feature = "fec")]
             fec,
             #[cfg(feature = "audit")]
-            audit_log,
-            #[cfg(feature = "audit")]
-            audit_key,
-            #[cfg(feature = "audit")]
-            audit_recipient,
+                audit:
+                AuditArgs {
+                    audit_log,
+                    audit_key,
+                    audit_recipient,
+                },
         } => {
             let hint_input = input.clone();
+            let fido2 = unlock.fido2();
+            let (tlock, tlock_url) = unlock.tlock();
             run_decrypt(
-                key,
-                passphrase_v10,
-                keyfile,
-                #[cfg(feature = "fido2")]
+                unlock.key,
+                unlock.passphrase_v10,
+                unlock.keyfile,
                 fido2,
-                #[cfg(not(feature = "fido2"))]
-                None,
                 no_config,
-                max_kdf_mem,
-                max_kdf_time,
+                unlock.max_kdf_mem,
+                unlock.max_kdf_time,
                 input,
                 output,
                 parallel,
                 force,
-                stealth,
-                #[cfg(feature = "tlock")]
+                unlock.stealth,
                 tlock,
-                #[cfg(not(feature = "tlock"))]
-                false,
-                #[cfg(feature = "tlock")]
                 tlock_url,
-                #[cfg(not(feature = "tlock"))]
-                None,
                 resume,
                 #[cfg(feature = "fec")]
                 fec,
@@ -1487,50 +1469,34 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             .map_err(|e| commands::decrypt::age_file_hint(e, &hint_input))
         }
         Command::Check {
-            key,
+            mut unlock,
             input,
             parallel,
-            passphrase_v10,
-            max_kdf_mem,
-            max_kdf_time,
-            keyfile,
-            #[cfg(feature = "fido2")]
-            fido2,
-            stealth,
-            #[cfg(feature = "tlock")]
-            tlock,
-            #[cfg(feature = "tlock")]
-            tlock_url,
             #[cfg(feature = "fec")]
             fec,
-        } => run_check(
-            key,
-            passphrase_v10,
-            keyfile,
-            #[cfg(feature = "fido2")]
-            fido2,
-            #[cfg(not(feature = "fido2"))]
-            None,
-            no_config,
-            max_kdf_mem,
-            max_kdf_time,
-            input,
-            parallel,
-            stealth,
-            #[cfg(feature = "tlock")]
-            tlock,
-            #[cfg(not(feature = "tlock"))]
-            false,
-            #[cfg(feature = "tlock")]
-            tlock_url,
-            #[cfg(not(feature = "tlock"))]
-            None,
-            #[cfg(feature = "fec")]
-            fec,
-            #[cfg(not(feature = "fec"))]
-            false,
-            json,
-        ),
+        } => {
+            let fido2 = unlock.fido2();
+            let (tlock, tlock_url) = unlock.tlock();
+            run_check(
+                unlock.key,
+                unlock.passphrase_v10,
+                unlock.keyfile,
+                fido2,
+                no_config,
+                unlock.max_kdf_mem,
+                unlock.max_kdf_time,
+                input,
+                parallel,
+                unlock.stealth,
+                tlock,
+                tlock_url,
+                #[cfg(feature = "fec")]
+                fec,
+                #[cfg(not(feature = "fec"))]
+                false,
+                json,
+            )
+        }
         Command::Inspect { input } => inspect(input.as_path(), json),
         #[cfg(feature = "audit")]
         Command::AuditVerify {
@@ -1554,13 +1520,13 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
                 input,
                 output,
                 armor,
-                force,
+                force: ForceArg { force },
             } => run_age_encrypt(recipients, input, output, armor, force, json),
             AgeCommand::Decrypt {
                 key,
                 input,
                 output,
-                force,
+                force: ForceArg { force },
             } => run_age_decrypt(key, input, output, force, json),
         },
         #[cfg(feature = "age-migrate")]
@@ -1600,28 +1566,33 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         }
         Command::SignKeygen {
             out,
-            force,
+            force: KeyForceArg { force },
             passphrase,
-            hardware,
-            label,
+            hw: HardwareKeyArgs { hardware, label },
             algorithm,
         } => run_sign_keygen(out, force, passphrase, hardware, label, algorithm, json),
         Command::Sign { key, input, output } => run_sign(key, input, output, json),
         Command::Verify {
             key,
-            ca_key,
-            revocations,
+            cert: CertCheckArgs {
+                ca_key,
+                revocations,
+            },
             sig,
             input,
         } => run_verify(key, ca_key, revocations, sig, input, json),
         Command::Revoke { key, reason } => run_revoke(key, &reason, json),
         Command::Rekey {
-            key,
-            recipient,
-            input,
-            output,
-            force,
-        } => run_rekey(key, recipient, input, output, force, json),
+            args:
+                HeaderRewriteArgs {
+                    key,
+                    recipient,
+                    input,
+                    output,
+                    force,
+                },
+            recursive,
+        } => run_rekey(key, recipient, input, output, force, recursive, json),
         Command::Rotate {
             old_key,
             new_key,
@@ -1629,11 +1600,14 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             recursive,
         } => run_rotate(old_key, new_key, input, recursive, json),
         Command::AddRecipient {
-            key,
-            recipient,
-            input,
-            output,
-            force,
+            args:
+                HeaderRewriteArgs {
+                    key,
+                    recipient,
+                    input,
+                    output,
+                    force,
+                },
         } => run_add_recipient(key, recipient, input, output, force, json),
         Command::Archive {
             recipient,
@@ -1653,11 +1627,12 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         Command::Signcrypt {
             key,
             recipient,
-            ca_key,
-            revocations,
+            cert: CertCheckArgs {
+                ca_key,
+                revocations,
+            },
             input,
-            output,
-            force,
+            out: PqfOutputArgs { output, force },
         } => run_signcrypt(
             key,
             recipient,
@@ -1671,11 +1646,12 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         Command::Signdecrypt {
             key,
             verifying_key,
-            ca_key,
-            revocations,
+            cert: CertCheckArgs {
+                ca_key,
+                revocations,
+            },
             input,
-            output,
-            force,
+            out: DecryptOutputArgs { output, force },
         } => run_signdecrypt(
             key,
             verifying_key,
@@ -1688,18 +1664,19 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         ),
         Command::IdentityKeygen {
             out,
-            force,
+            force: KeyForceArg { force },
             passphrase,
         } => run_identity_keygen(out, force, passphrase, json),
         Command::Seal {
             key,
             recipient_identity,
             recipient,
-            ca_key,
-            revocations,
+            cert: CertCheckArgs {
+                ca_key,
+                revocations,
+            },
             input,
-            output,
-            force,
+            out: PqfOutputArgs { output, force },
         } => run_seal(
             key,
             recipient_identity,
@@ -1716,8 +1693,7 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             identity_key,
             sender_identity,
             input,
-            output,
-            force,
+            out: DecryptOutputArgs { output, force },
         } => run_unseal(
             key,
             identity_key,
@@ -1734,9 +1710,11 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             out,
             force,
         } => run_split_key(key, threshold, shares, out, force, json),
-        Command::ReconstructKey { shares, out, force } => {
-            run_reconstruct_key(shares, out, force, json)
-        }
+        Command::ReconstructKey {
+            shares,
+            out,
+            force: KeyForceArg { force },
+        } => run_reconstruct_key(shares, out, force, json),
         Command::Repassphrase { key, from_legacy } => run_repassphrase(key, from_legacy, json),
         Command::Doctor {
             file,
@@ -1758,10 +1736,14 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         Command::ImportKey {
             from,
             out,
-            force,
+            force: KeyForceArg { force },
             passphrase,
         } => run_import_key(from, out, force, passphrase, json),
-        Command::ExportAge { key, output, force } => run_export_age(key, output, force, json),
+        Command::ExportAge {
+            key,
+            output,
+            force: ForceArg { force },
+        } => run_export_age(key, output, force, json),
         #[cfg(feature = "update-check")]
         Command::CheckUpdate => run_check_update(json),
         Command::Fingerprint { key, qr } => run_fingerprint(&key, qr, json),
@@ -1774,7 +1756,7 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             allow_encrypt,
             allow_sign,
             output,
-            force,
+            force: ForceArg { force },
         } => run_issue_cert(
             ca_key,
             &subject,
@@ -1798,20 +1780,170 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
             existing,
             reason,
             output,
-            force,
+            force: ForceArg { force },
         } => run_revoke_cert(ca_key, cert, existing, &reason, output, force, json),
         #[cfg(feature = "stego")]
         Command::Bury {
             image,
             file,
             output,
-            force,
+            force: ForceArg { force },
         } => run_bury(&image, &file, output, force, json),
         #[cfg(feature = "stego")]
         Command::Exhume {
             image,
             output,
-            force,
+            force: ForceArg { force },
         } => run_exhume(&image, output, force, json),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    /// Runs `f` on a 16 MB-stack thread, as `main` does (see `main` for why).
+    fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn parser thread")
+            .join()
+            .expect("parser thread panicked")
+    }
+
+    fn parse(args: &[&str]) -> Result<(), clap::error::ErrorKind> {
+        let mut argv: Vec<String> = vec!["pqfile".to_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        on_big_stack(move || Cli::try_parse_from(argv).map(|_| ()).map_err(|e| e.kind()))
+    }
+
+    /// clap's own consistency check: every `conflicts_with`/`requires` id
+    /// must name a real arg, including ids that cross flattened structs.
+    #[test]
+    fn clap_definition_is_consistent() {
+        on_big_stack(|| Cli::command().debug_assert());
+    }
+
+    #[test]
+    fn stealth_conflicts_with_passphrase_in_decrypt_and_check() {
+        use clap::error::ErrorKind::ArgumentConflict;
+        // Previously accepted by `decrypt` (the passphrase was silently
+        // ignored); `check` already rejected it.
+        assert_eq!(
+            parse(&["decrypt", "--stealth", "--passphrase", "f.pqf"]),
+            Err(ArgumentConflict)
+        );
+        assert_eq!(
+            parse(&["check", "--stealth", "--passphrase", "f.pqf"]),
+            Err(ArgumentConflict)
+        );
+        assert!(parse(&["decrypt", "--stealth", "-k", "k.pem", "f.pqf"]).is_ok());
+    }
+
+    #[test]
+    fn unlock_group_constraints_hold_for_decrypt_and_check() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+        for cmd in ["decrypt", "check"] {
+            assert_eq!(
+                parse(&[cmd, "-k", "k.pem", "--passphrase", "f.pqf"]),
+                Err(ArgumentConflict)
+            );
+            assert_eq!(
+                parse(&[cmd, "--keyfile", "kf", "f.pqf"]),
+                Err(MissingRequiredArgument)
+            );
+            assert!(parse(&[cmd, "--passphrase", "--keyfile", "kf", "f.pqf"]).is_ok());
+        }
+        // Cross-struct id: decrypt --resume vs the flattened passphrase flag.
+        assert_eq!(
+            parse(&["decrypt", "--resume", "--passphrase", "f.pqf"]),
+            Err(ArgumentConflict)
+        );
+    }
+
+    #[test]
+    fn revocations_requires_ca_key() {
+        use clap::error::ErrorKind::MissingRequiredArgument;
+        assert_eq!(
+            parse(&["encrypt", "-r", "pub.pem", "--revocations", "crl", "in"]),
+            Err(MissingRequiredArgument)
+        );
+        assert!(parse(&[
+            "encrypt",
+            "-r",
+            "pub.pem",
+            "--ca-key",
+            "ca.pem",
+            "--revocations",
+            "crl",
+            "in"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn hardware_key_group_constraints() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+        for cmd in ["keygen", "sign-keygen"] {
+            assert_eq!(
+                parse(&[
+                    cmd,
+                    "--out",
+                    "d",
+                    "--hardware",
+                    "--label",
+                    "x",
+                    "--passphrase"
+                ]),
+                Err(ArgumentConflict)
+            );
+            assert_eq!(
+                parse(&[cmd, "--out", "d", "--label", "x"]),
+                Err(MissingRequiredArgument)
+            );
+        }
+    }
+
+    #[test]
+    fn rekey_recursive_conflicts_with_output() {
+        use clap::error::ErrorKind::ArgumentConflict;
+        assert!(parse(&["rekey", "-k", "k", "-r", "p", "--recursive", "dir"]).is_ok());
+        assert_eq!(
+            parse(&[
+                "rekey",
+                "-k",
+                "k",
+                "-r",
+                "p",
+                "--recursive",
+                "-o",
+                "x",
+                "dir"
+            ]),
+            Err(ArgumentConflict)
+        );
+    }
+
+    #[test]
+    fn rotate_is_hidden_but_still_parses() {
+        on_big_stack(|| {
+            let cmd = Cli::command();
+            let rotate = cmd
+                .get_subcommands()
+                .find(|c| c.get_name() == "rotate")
+                .expect("rotate still exists");
+            assert!(rotate.is_hide_set());
+        });
+        assert!(parse(&[
+            "rotate",
+            "--old-key",
+            "k",
+            "--new-key",
+            "p",
+            "--recursive",
+            "dir"
+        ])
+        .is_ok());
     }
 }

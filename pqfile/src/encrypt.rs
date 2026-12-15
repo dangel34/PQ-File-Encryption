@@ -2,7 +2,7 @@ use rayon::prelude::*;
 use std::io::{Read, Write};
 
 use chacha20poly1305::{
-    aead::{Aead, AeadInOut, KeyInit, Payload},
+    aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Key, Nonce,
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -14,18 +14,18 @@ use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
 use crate::kem_backend::{ActiveKemBackend, KemBackend, KemSize};
 
 use crate::format::{
-    chunk_nonce, commitment_for_stream, commitment_for_v10, fill_chunk, hybrid_hkdf,
-    make_chunk_aad, PqfHeader, PqfHeaderV4, PqfHeaderV8, RecipientEntryV4, RecipientEntryV8,
-    BASE_NONCE_LEN, CHUNK_SIZE, COMPRESSION_NONE, EK_LEN_1024, EK_LEN_512, EK_LEN_768,
-    HEADER_LEN_768, HYBRID_CT_LEN_768, HYBRID_EK_LEN_768, KEM_VARIANT_1024, KEM_VARIANT_512,
-    KEM_VARIANT_768, KEM_VARIANT_HYBRID_768, KEM_VARIANT_XWING, MAX_CHUNK_SIZE, MAX_ORIGINAL_SIZE,
-    NONCE_LEN, PADDED_CT_LEN, VERSION, VERSION_AUTH_BIT, VERSION_V3, VERSION_V4, VERSION_V5,
-    VERSION_V8, VERSION_V9, WRAPPED_KEY_LEN,
+    commitment_for_stream, commitment_for_v10, fill_chunk, hybrid_hkdf, seal_chunk, PqfHeader,
+    PqfHeaderV4, PqfHeaderV8, RecipientEntryV4, RecipientEntryV8, BASE_NONCE_LEN, CHUNK_SIZE,
+    COMPRESSION_NONE, EK_LEN_1024, EK_LEN_512, EK_LEN_768, HEADER_LEN_768, HYBRID_CT_LEN_768,
+    HYBRID_EK_LEN_768, KEM_VARIANT_1024, KEM_VARIANT_512, KEM_VARIANT_768, KEM_VARIANT_HYBRID_768,
+    KEM_VARIANT_XWING, MAX_CHUNK_SIZE, MAX_ORIGINAL_SIZE, NONCE_LEN, PADDED_CT_LEN, VERSION,
+    VERSION_AUTH_BIT, VERSION_V3, VERSION_V4, VERSION_V5, VERSION_V8, VERSION_V9, WRAPPED_KEY_LEN,
 };
 // Used only in the native compressed-encrypt path and its tests.
 #[cfg(not(target_arch = "wasm32"))]
 use crate::format::{COMPRESSION_ZSTD, VERSION_V6};
 use crate::keygen::{PUB_TAG, PUB_TAG_1024, PUB_TAG_512, PUB_TAG_HYBRID_768, PUB_TAG_XWING};
+use crate::second_factor::SecondFactor;
 use crate::secret::LockedSecret;
 
 pub(crate) enum EkVariant {
@@ -906,6 +906,10 @@ pub fn encrypt_stream_compressed(
 /// [`crate::decrypt::decrypt_stream_passphrase`], so files written by this function are
 /// always decryptable without adjusting `--max-kdf-mem` / `--max-kdf-time`.
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase(
     passphrase: &str,
     original_size: u64,
@@ -913,8 +917,9 @@ pub fn encrypt_stream_passphrase(
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
     use crate::passphrase::{ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST};
-    encrypt_stream_passphrase_with_params(
+    encrypt_stream_passphrase_with_factor(
         passphrase,
+        SecondFactor::None,
         ARGON2_M_COST,
         ARGON2_T_COST,
         ARGON2_P_COST,
@@ -934,6 +939,10 @@ pub fn encrypt_stream_passphrase(
 /// the ceiling (`decrypt_stream_passphrase_with_limits`, or the CLI's
 /// `--max-kdf-mem` / `--max-kdf-time`).
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase_with_params(
     passphrase: &str,
     m_kib: u32,
@@ -943,9 +952,9 @@ pub fn encrypt_stream_passphrase_with_params(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    encrypt_stream_passphrase_inner(
+    encrypt_stream_passphrase_with_factor(
         passphrase,
-        None,
+        SecondFactor::None,
         m_kib,
         t_cost,
         p_cost,
@@ -970,6 +979,10 @@ pub fn encrypt_stream_passphrase_with_params(
 ///
 /// [`PqfileError::KeyfileRequired`]: crate::error::PqfileError::KeyfileRequired
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase_keyfile(
     passphrase: &str,
     keyfile: &[u8],
@@ -978,9 +991,9 @@ pub fn encrypt_stream_passphrase_keyfile(
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
     use crate::passphrase::{ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST};
-    encrypt_stream_passphrase_keyfile_with_params(
+    encrypt_stream_passphrase_with_factor(
         passphrase,
-        keyfile,
+        SecondFactor::Keyfile(keyfile),
         ARGON2_M_COST,
         ARGON2_T_COST,
         ARGON2_P_COST,
@@ -994,6 +1007,10 @@ pub fn encrypt_stream_passphrase_keyfile(
 /// See [`encrypt_stream_passphrase_with_params`] for the KDF-ceiling caveats.
 #[allow(clippy::too_many_arguments)]
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase_keyfile_with_params(
     passphrase: &str,
     keyfile: &[u8],
@@ -1004,16 +1021,9 @@ pub fn encrypt_stream_passphrase_keyfile_with_params(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    if keyfile.is_empty() {
-        return Err(PqfileError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "keyfile is empty; a keyfile must contain at least one byte",
-        )));
-    }
-    let secret = crate::passphrase::keyfile_secret(keyfile);
-    encrypt_stream_passphrase_inner(
+    encrypt_stream_passphrase_with_factor(
         passphrase,
-        Some((crate::format::V10_FLAG_KEYFILE, secret)),
+        SecondFactor::Keyfile(keyfile),
         m_kib,
         t_cost,
         p_cost,
@@ -1037,6 +1047,10 @@ pub fn encrypt_stream_passphrase_keyfile_with_params(
 /// before the KDF runs. Use [`crate::decrypt::decrypt_stream_passphrase_fido2`]
 /// to decrypt.
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase_fido2(
     passphrase: &str,
     hmac_secret: &[u8; 32],
@@ -1045,9 +1059,9 @@ pub fn encrypt_stream_passphrase_fido2(
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
     use crate::passphrase::{ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST};
-    encrypt_stream_passphrase_fido2_with_params(
+    encrypt_stream_passphrase_with_factor(
         passphrase,
-        hmac_secret,
+        SecondFactor::Fido2(hmac_secret),
         ARGON2_M_COST,
         ARGON2_T_COST,
         ARGON2_P_COST,
@@ -1061,6 +1075,10 @@ pub fn encrypt_stream_passphrase_fido2(
 /// See [`encrypt_stream_passphrase_with_params`] for the KDF-ceiling caveats.
 #[allow(clippy::too_many_arguments)]
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase_fido2_with_params(
     passphrase: &str,
     hmac_secret: &[u8; 32],
@@ -1071,10 +1089,9 @@ pub fn encrypt_stream_passphrase_fido2_with_params(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    let secret = crate::passphrase::fido2_secret(hmac_secret);
-    encrypt_stream_passphrase_inner(
+    encrypt_stream_passphrase_with_factor(
         passphrase,
-        Some((crate::format::V10_FLAG_FIDO2, secret)),
+        SecondFactor::Fido2(hmac_secret),
         m_kib,
         t_cost,
         p_cost,
@@ -1098,6 +1115,10 @@ pub fn encrypt_stream_passphrase_fido2_with_params(
 /// runs. Use [`crate::decrypt::decrypt_stream_passphrase_webauthn_prf`] to
 /// decrypt.
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase_webauthn_prf(
     passphrase: &str,
     prf_output: &[u8; 32],
@@ -1106,9 +1127,9 @@ pub fn encrypt_stream_passphrase_webauthn_prf(
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
     use crate::passphrase::{ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST};
-    encrypt_stream_passphrase_webauthn_prf_with_params(
+    encrypt_stream_passphrase_with_factor(
         passphrase,
-        prf_output,
+        SecondFactor::WebauthnPrf(prf_output),
         ARGON2_M_COST,
         ARGON2_T_COST,
         ARGON2_P_COST,
@@ -1122,6 +1143,10 @@ pub fn encrypt_stream_passphrase_webauthn_prf(
 /// See [`encrypt_stream_passphrase_with_params`] for the KDF-ceiling caveats.
 #[allow(clippy::too_many_arguments)]
 #[must_use = "encryption result must be used"]
+#[deprecated(
+    since = "4.6.0",
+    note = "use `encrypt_stream_passphrase_with_factor` with a `SecondFactor`; removed in 5.0"
+)]
 pub fn encrypt_stream_passphrase_webauthn_prf_with_params(
     passphrase: &str,
     prf_output: &[u8; 32],
@@ -1132,10 +1157,74 @@ pub fn encrypt_stream_passphrase_webauthn_prf_with_params(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<(), PqfileError> {
-    let secret = crate::passphrase::webauthn_prf_secret(prf_output);
+    encrypt_stream_passphrase_with_factor(
+        passphrase,
+        SecondFactor::WebauthnPrf(prf_output),
+        m_kib,
+        t_cost,
+        p_cost,
+        original_size,
+        reader,
+        writer,
+    )
+}
+
+/// Encrypts a stream to the v10 passphrase-only format with an optional
+/// [`SecondFactor`] and caller-chosen Argon2id parameters.
+///
+/// This one function covers every passphrase encrypt variant:
+/// [`encrypt_stream_passphrase`] is `SecondFactor::None` with the default
+/// parameters (m=65536 KiB, t=3, p=4), and the `_keyfile`,
+/// `_fido2` and `_webauthn_prf` variants (with or without `_with_params`)
+/// are the corresponding [`SecondFactor`] kinds. See those functions for
+/// what each factor means, and [`encrypt_stream_passphrase_with_params`] for
+/// the decrypt-side KDF ceiling caveats of non-default parameters.
+///
+/// The factor's hashed value is mixed into Argon2id as its secret input and
+/// the header records which kind the file requires. Decrypt with
+/// [`crate::decrypt::decrypt_stream_passphrase_with_factor`] and the same
+/// factor.
+///
+/// # Errors
+///
+/// - `Io(InvalidInput)` if `second_factor` is an empty
+///   [`SecondFactor::Keyfile`] (an empty keyfile adds no second factor).
+/// - Argon2id parameter errors, I/O errors from `reader`/`writer`, and
+///   `EncryptionFailure` as for the other encrypt functions.
+#[allow(clippy::too_many_arguments)]
+#[must_use = "encryption result must be used"]
+pub fn encrypt_stream_passphrase_with_factor(
+    passphrase: &str,
+    second_factor: SecondFactor<'_>,
+    m_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    original_size: u64,
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+) -> Result<(), PqfileError> {
+    use crate::format::{V10_FLAG_FIDO2, V10_FLAG_KEYFILE, V10_FLAG_WEBAUTHN_PRF};
+    use crate::passphrase::{fido2_secret, keyfile_secret, webauthn_prf_secret};
+
+    let second_factor = match second_factor {
+        SecondFactor::None => None,
+        SecondFactor::Keyfile(keyfile) => {
+            if keyfile.is_empty() {
+                return Err(PqfileError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "keyfile is empty; a keyfile must contain at least one byte",
+                )));
+            }
+            Some((V10_FLAG_KEYFILE, keyfile_secret(keyfile)))
+        }
+        SecondFactor::Fido2(hmac_secret) => Some((V10_FLAG_FIDO2, fido2_secret(hmac_secret))),
+        SecondFactor::WebauthnPrf(prf_output) => {
+            Some((V10_FLAG_WEBAUTHN_PRF, webauthn_prf_secret(prf_output)))
+        }
+    };
     encrypt_stream_passphrase_inner(
         passphrase,
-        Some((crate::format::V10_FLAG_WEBAUTHN_PRF, secret)),
+        second_factor,
         m_kib,
         t_cost,
         p_cost,
@@ -1216,17 +1305,16 @@ pub(crate) fn encrypt_chunks(
     loop {
         let next_len = fill_chunk(reader, &mut next)?;
         let is_last = next_len == 0;
-        let cn = chunk_nonce(base_nonce, counter);
-        let (aad_buf, aad_len) = make_chunk_aad(counter, is_last, key_commitment);
-        let tag = cipher
-            .encrypt_inout_detached(
-                cn.as_slice().try_into().expect("12-byte nonce"),
-                &aad_buf[..aad_len],
-                (&mut current[..current_len]).into(),
-            )
-            .map_err(|_| PqfileError::EncryptionFailure)?;
+        let tag = seal_chunk(
+            cipher,
+            base_nonce,
+            counter,
+            is_last,
+            key_commitment,
+            &mut current[..current_len],
+        )?;
         writer.write_all(&current[..current_len])?;
-        writer.write_all(tag.as_ref())?;
+        writer.write_all(&tag)?;
         if is_last {
             break;
         }
@@ -1400,16 +1488,8 @@ where
         let first = match rx.recv() {
             Err(_) => {
                 // Empty input: emit a single zero-length chunk.
-                let cn = chunk_nonce(base_nonce, 0);
-                let (aad_buf, aad_len) = make_chunk_aad(0, true, key_commitment);
-                let tag = cipher
-                    .encrypt_inout_detached(
-                        cn.as_slice().try_into().expect("12-byte nonce"),
-                        &aad_buf[..aad_len],
-                        (&mut [] as &mut [u8]).into(),
-                    )
-                    .map_err(|_| PqfileError::EncryptionFailure)?;
-                writer.write_all(tag.as_ref())?;
+                let tag = seal_chunk(cipher, base_nonce, 0, true, key_commitment, &mut [])?;
+                writer.write_all(&tag)?;
                 return Ok(());
             }
             Ok(Err(e)) => return Err(PqfileError::Io(e)),
@@ -1423,17 +1503,16 @@ where
             let is_last = matches!(next, Err(_) | Ok(Ok((_, 0))));
             let (current_buf, current_len) = &mut current;
 
-            let cn = chunk_nonce(base_nonce, counter);
-            let (aad_buf, aad_len) = make_chunk_aad(counter, is_last, key_commitment);
-            let tag = cipher
-                .encrypt_inout_detached(
-                    cn.as_slice().try_into().expect("12-byte nonce"),
-                    &aad_buf[..aad_len],
-                    (&mut current_buf[..*current_len]).into(),
-                )
-                .map_err(|_| PqfileError::EncryptionFailure)?;
+            let tag = seal_chunk(
+                cipher,
+                base_nonce,
+                counter,
+                is_last,
+                key_commitment,
+                &mut current_buf[..*current_len],
+            )?;
             writer.write_all(&current_buf[..*current_len])?;
-            writer.write_all(tag.as_ref())?;
+            writer.write_all(&tag)?;
 
             if is_last {
                 break;
@@ -1536,17 +1615,9 @@ pub fn encrypt_stream_parallel(
     let first_len = fill_chunk(reader, &mut first)?;
     if first_len == 0 {
         // Empty input: emit a single empty authenticated last chunk
-        let cn = chunk_nonce(&base_nonce, 0);
-        let (aad_buf, aad_len) = make_chunk_aad(0, true, &key_commitment);
         let cipher = ChaCha20Poly1305::new(key_bytes.as_ref().try_into().expect("32-byte key"));
-        let tag = cipher
-            .encrypt_inout_detached(
-                cn.as_slice().try_into().expect("12-byte nonce"),
-                &aad_buf[..aad_len],
-                (&mut [] as &mut [u8]).into(),
-            )
-            .map_err(|_| PqfileError::EncryptionFailure)?;
-        writer.write_all(tag.as_ref())?;
+        let tag = seal_chunk(&cipher, &base_nonce, 0, true, &key_commitment, &mut [])?;
+        writer.write_all(&tag)?;
         return Ok(());
     }
 
@@ -1591,20 +1662,17 @@ pub fn encrypt_stream_parallel(
                     .checked_add(i as u32)
                     .ok_or(PqfileError::EncryptionFailure)?;
                 let is_last = batch_is_final && i == batch_len - 1;
-                let cn = chunk_nonce(&base_nonce, c);
-                let (aad_buf, aad_len) = make_chunk_aad(c, is_last, &key_commitment);
                 let cipher =
                     ChaCha20Poly1305::new(key_bytes.as_ref().try_into().expect("32-byte key"));
-                let tag = cipher
-                    .encrypt_inout_detached(
-                        cn.as_slice().try_into().expect("12-byte nonce"),
-                        &aad_buf[..aad_len],
-                        (&mut chunk[..chunk_len]).into(),
-                    )
-                    .map_err(|_| PqfileError::EncryptionFailure)?;
-                let mut tag_arr = [0u8; 16];
-                tag_arr.copy_from_slice(tag.as_ref());
-                Ok((chunk, chunk_len, tag_arr))
+                let tag = seal_chunk(
+                    &cipher,
+                    &base_nonce,
+                    c,
+                    is_last,
+                    &key_commitment,
+                    &mut chunk[..chunk_len],
+                )?;
+                Ok((chunk, chunk_len, tag))
             })
             .collect();
 
@@ -1627,6 +1695,7 @@ pub fn encrypt_stream_parallel(
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // exercises the deprecated wrappers until 5.0
 mod tests {
     use super::*;
     use crate::decrypt::decrypt_stream;

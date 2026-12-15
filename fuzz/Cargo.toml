@@ -9,9 +9,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# `stego` and `fec` enabled here so fuzz_exhume and fuzz_fec_repair can
-# exercise them; the other targets are unaffected by the extra features.
-pqfile = { path = "../pqfile", features = ["stego", "fec"] }
+# `stego`, `fec` and `audit` enabled here so fuzz_exhume, fuzz_fec_repair
+# and fuzz_audit_record can exercise them; the other targets are unaffected
+# by the extra features.
+pqfile = { path = "../pqfile", features = ["stego", "fec", "audit"] }
 # Wraps fuzz input in the right PEM tag (fuzz_cert, fuzz_recipient_and_shares).
 pem = "4"
 
@@ -60,5 +61,17 @@ doc = false
 [[bin]]
 name = "fuzz_recipient_and_shares"
 path = "fuzz_targets/fuzz_recipient_and_shares.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_archive_manifest"
+path = "fuzz_targets/fuzz_archive_manifest.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_audit_record"
+path = "fuzz_targets/fuzz_audit_record.rs"
 test = false
 doc = false

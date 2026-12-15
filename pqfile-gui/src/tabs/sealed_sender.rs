@@ -11,6 +11,36 @@ use eframe::egui::{self, RichText, Vec2};
 use pqfile::sealed_sender;
 use zeroize::Zeroize;
 
+/// Sealed Sender tab state: identity keygen, Seal, and Unseal.
+#[derive(Default)]
+pub(crate) struct SealedSenderState {
+    pub(crate) sub_tab: SealedSenderSubTab,
+    pub(crate) identity_use_passphrase: bool,
+    pub(crate) identity_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) identity_passphrase_confirm: zeroize::Zeroizing<String>,
+    pub(crate) identity_status: crate::types::OpStatus,
+    pub(crate) seal_sender_identity_key: crate::types::FileInput,
+    pub(crate) seal_sender_identity_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) seal_sender_identity_passphrase_visible: bool,
+    pub(crate) seal_recipient_identity_pubkey: crate::types::FileInput,
+    pub(crate) seal_recipient_pubkey: crate::types::FileInput,
+    pub(crate) seal_input: crate::types::FileInput,
+    pub(crate) seal_status: crate::types::OpStatus,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) seal_output_path: Option<String>,
+    pub(crate) unseal_privkey: crate::types::FileInput,
+    pub(crate) unseal_privkey_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) unseal_privkey_passphrase_visible: bool,
+    pub(crate) unseal_identity_key: crate::types::FileInput,
+    pub(crate) unseal_identity_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) unseal_identity_passphrase_visible: bool,
+    pub(crate) unseal_sender_identity_pubkey: crate::types::FileInput,
+    pub(crate) unseal_input: crate::types::FileInput,
+    pub(crate) unseal_status: crate::types::OpStatus,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) unseal_output_path: Option<String>,
+}
+
 impl PqfileApp {
     pub(crate) fn show_sealed_sender(&mut self, ui: &mut egui::Ui, dark: bool) {
         if tab_heading_help(ui, "Sealed Sender", dark) {
@@ -27,9 +57,21 @@ impl PqfileApp {
         );
         ui.add_space(10.0);
 
+        if self.pq_only_active() {
+            ui.label(
+                RichText::new(format!(
+                    "⚠  The post-quantum-only policy is on, so sealed sender is disabled: {}.",
+                    crate::pq_policy::SEALED_SENDER_REASON
+                ))
+                .size(12.5)
+                .color(c_yellow(dark)),
+            );
+            ui.add_space(8.0);
+        }
+
         seg_tabs(
             ui,
-            &mut self.sealed_sender_sub_tab,
+            &mut self.sealed.sub_tab,
             &[
                 ("Identity Keys", SealedSenderSubTab::Identity),
                 ("Seal", SealedSenderSubTab::Seal),
@@ -38,7 +80,7 @@ impl PqfileApp {
             dark,
         );
 
-        match self.sealed_sender_sub_tab {
+        match self.sealed.sub_tab {
             SealedSenderSubTab::Identity => self.show_identity_keygen_section(ui, dark),
             SealedSenderSubTab::Seal => self.show_seal_section(ui, dark),
             SealedSenderSubTab::Unseal => self.show_unseal_section(ui, dark),
@@ -94,22 +136,22 @@ impl PqfileApp {
 
         card(ui, c_card(dark), c_surface1(dark), |ui| {
             ui.checkbox(
-                &mut self.identity_keygen_use_passphrase,
+                &mut self.sealed.identity_use_passphrase,
                 RichText::new("Protect the identity private key with a passphrase")
                     .size(13.0)
                     .color(c_subtext(dark)),
             );
-            if self.identity_keygen_use_passphrase {
+            if self.sealed.identity_use_passphrase {
                 ui.add_space(6.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut *self.identity_keygen_passphrase)
+                    egui::TextEdit::singleline(&mut *self.sealed.identity_passphrase)
                         .hint_text("Enter passphrase…")
                         .password(true)
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut *self.identity_keygen_passphrase_confirm)
+                    egui::TextEdit::singleline(&mut *self.sealed.identity_passphrase_confirm)
                         .hint_text("Confirm passphrase…")
                         .password(true)
                         .desired_width(f32::INFINITY),
@@ -134,22 +176,28 @@ impl PqfileApp {
             self.do_identity_keygen();
         }
 
-        show_status(ui, &self.identity_keygen_status, dark);
+        show_status(ui, &self.sealed.identity_status, dark);
     }
 
-    fn do_identity_keygen(&mut self) {
-        let passphrase: Option<zeroize::Zeroizing<String>> = if self.identity_keygen_use_passphrase
+    pub(crate) fn do_identity_keygen(&mut self) {
+        if self.pq_only_active() {
+            self.sealed.identity_status = OpStatus::Err(crate::pq_policy::refusal(
+                crate::pq_policy::SEALED_SENDER_REASON,
+            ));
+            return;
+        }
+        let passphrase: Option<zeroize::Zeroizing<String>> = if self.sealed.identity_use_passphrase
         {
-            if *self.identity_keygen_passphrase != *self.identity_keygen_passphrase_confirm {
-                self.identity_keygen_status = OpStatus::Err("Passphrases do not match.".to_owned());
+            if *self.sealed.identity_passphrase != *self.sealed.identity_passphrase_confirm {
+                self.sealed.identity_status = OpStatus::Err("Passphrases do not match.".to_owned());
                 return;
             }
-            if self.identity_keygen_passphrase.is_empty() {
-                self.identity_keygen_status =
+            if self.sealed.identity_passphrase.is_empty() {
+                self.sealed.identity_status =
                     OpStatus::Err("Enter a passphrase or uncheck the option.".to_owned());
                 return;
             }
-            Some(self.identity_keygen_passphrase.clone())
+            Some(self.sealed.identity_passphrase.clone())
         } else {
             None
         };
@@ -157,13 +205,13 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.settings.output_dir.trim().is_empty() {
-                self.identity_keygen_status =
+                self.sealed.identity_status =
                     OpStatus::Err("Set a default output directory in Settings first.".to_owned());
                 return;
             }
             let dir = std::path::Path::new(&self.settings.output_dir);
             let force = !self.settings.confirm_overwrite;
-            self.identity_keygen_status = match sealed_sender::identity_keygen(
+            self.sealed.identity_status = match sealed_sender::identity_keygen(
                 dir,
                 force,
                 passphrase.as_deref().map(String::as_str),
@@ -183,18 +231,18 @@ impl PqfileApp {
                 Ok(r) => {
                     crate::widgets::download_bytes("identity_pubkey.pem", r.pk_pem.as_bytes());
                     crate::widgets::download_bytes("identity_privkey.pem", r.sk_pem.as_bytes());
-                    self.identity_keygen_status = OpStatus::Ok(format!(
+                    self.sealed.identity_status = OpStatus::Ok(format!(
                         "identity_pubkey.pem and identity_privkey.pem downloaded.\n\
                          Fingerprint: {}",
                         r.pk_fingerprint,
                     ));
                 }
-                Err(e) => self.identity_keygen_status = OpStatus::Err(e.to_string()),
+                Err(e) => self.sealed.identity_status = OpStatus::Err(e.to_string()),
             }
         }
 
-        self.identity_keygen_passphrase.zeroize();
-        self.identity_keygen_passphrase_confirm.zeroize();
+        self.sealed.identity_passphrase.zeroize();
+        self.sealed.identity_passphrase_confirm.zeroize();
     }
 
     // ── Seal ──────────────────────────────────────────────────────────────
@@ -206,7 +254,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Your identity private key (identity_privkey.pem)",
-                &mut self.seal_sender_identity_key,
+                &mut self.sealed.seal_sender_identity_key,
                 "PEM",
                 &["pem"],
                 dark,
@@ -215,8 +263,8 @@ impl PqfileApp {
             pp_submitted = passphrase_row(
                 ui,
                 "Identity key passphrase:",
-                &mut self.seal_sender_identity_passphrase,
-                &mut self.seal_sender_identity_passphrase_visible,
+                &mut self.sealed.seal_sender_identity_passphrase,
+                &mut self.sealed.seal_sender_identity_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -224,7 +272,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Recipient's identity public key (identity_pubkey.pem)",
-                &mut self.seal_recipient_identity_pubkey,
+                &mut self.sealed.seal_recipient_identity_pubkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -233,7 +281,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Recipient's encryption public key (pubkey.pem)",
-                &mut self.seal_recipient_pubkey,
+                &mut self.sealed.seal_recipient_pubkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -242,7 +290,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "File to seal and encrypt",
-                &mut self.seal_input,
+                &mut self.sealed.seal_input,
                 "Any file",
                 &[],
                 dark,
@@ -250,63 +298,78 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.seal_sender_identity_key.loaded()
-            && self.seal_recipient_identity_pubkey.loaded()
-            && self.seal_recipient_pubkey.loaded()
-            && self.seal_input.loaded();
+        let ready = self.sealed.seal_sender_identity_key.loaded()
+            && self.sealed.seal_recipient_identity_pubkey.loaded()
+            && self.sealed.seal_recipient_pubkey.loaded()
+            && self.sealed.seal_input.loaded();
         crate::widgets::action_button(ui, "🕶  Seal", 180.0, ready, pp_submitted, dark, || {
             self.do_seal();
         });
 
         #[cfg(not(target_arch = "wasm32"))]
-        crate::widgets::reveal_button_if_ok(ui, &self.seal_status, &self.seal_output_path, dark);
+        crate::widgets::reveal_button_if_ok(
+            ui,
+            &self.sealed.seal_status,
+            &self.sealed.seal_output_path,
+            dark,
+        );
 
-        show_status(ui, &self.seal_status, dark);
+        show_status(ui, &self.sealed.seal_status, dark);
     }
 
-    fn do_seal(&mut self) {
-        let sk_pem = match self.seal_sender_identity_key.as_str().map(str::to_owned) {
+    pub(crate) fn do_seal(&mut self) {
+        if self.pq_only_active() {
+            self.sealed.seal_status = OpStatus::Err(crate::pq_policy::refusal(
+                crate::pq_policy::SEALED_SENDER_REASON,
+            ));
+            return;
+        }
+        let sk_pem = match self
+            .sealed
+            .seal_sender_identity_key
+            .as_str()
+            .map(str::to_owned)
+        {
             Some(s) => s,
             None => {
-                self.seal_status =
+                self.sealed.seal_status =
                     OpStatus::Err("Load your identity private key first.".to_owned());
                 return;
             }
         };
         let recipient_identity_pk_pem = match self
+            .sealed
             .seal_recipient_identity_pubkey
             .as_str()
             .map(str::to_owned)
         {
             Some(s) => s,
             None => {
-                self.seal_status =
+                self.sealed.seal_status =
                     OpStatus::Err("Load the recipient's identity public key first.".to_owned());
                 return;
             }
         };
-        let recipient_pubkey_pem = match self.seal_recipient_pubkey.as_str().map(str::to_owned) {
-            Some(s) => s,
-            None => {
-                self.seal_status =
-                    OpStatus::Err("Load the recipient's encryption public key first.".to_owned());
+        let recipient_pubkey_pem = match self
+            .sealed
+            .seal_recipient_pubkey
+            .recipient_pem("Load the recipient's encryption public key first.")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.sealed.seal_status = OpStatus::Err(e);
                 return;
             }
         };
-        let data = match self.seal_input.data.clone() {
+        let data = match self.sealed.seal_input.data.clone() {
             Some(d) => d,
             None => {
-                self.seal_status = OpStatus::Err("Choose a file to seal.".to_owned());
+                self.sealed.seal_status = OpStatus::Err("Choose a file to seal.".to_owned());
                 return;
             }
         };
-        let passphrase = if self.seal_sender_identity_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.seal_sender_identity_passphrase).clone(),
-            ))
-        };
+        let passphrase =
+            crate::widgets::take_passphrase(&mut self.sealed.seal_sender_identity_passphrase);
 
         let mut output = Vec::new();
         match sealed_sender::seal_bytes(
@@ -319,27 +382,27 @@ impl PqfileApp {
             pqfile::format::CHUNK_SIZE,
         ) {
             Ok(()) => {
-                let out_name = format!("{}.pqf", self.seal_input.name);
+                let out_name = format!("{}.pqf", self.sealed.seal_input.name);
                 #[cfg(not(target_arch = "wasm32"))]
                 let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.seal_input.path.as_deref(),
+                    self.sealed.seal_input.path.as_deref(),
                     &out_name,
                     &self.settings.output_dir,
-                    |p| {
-                        let mut q = p.to_path_buf();
-                        q.set_extension("pqf");
-                        q
-                    },
+                    // Append, like the CLI and the Encrypt tab: replacing
+                    // the extension would turn report.pdf into report.pqf,
+                    // losing ".pdf" on unseal and making a.pdf and a.docx
+                    // collide.
+                    |p| p.with_file_name(&out_name),
                 ));
                 #[cfg(target_arch = "wasm32")]
                 let native_path: Option<std::path::PathBuf> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    self.seal_output_path = native_path
+                    self.sealed.seal_output_path = native_path
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
                 }
-                self.seal_status = save_result(
+                self.sealed.seal_status = save_result(
                     &out_name,
                     &output,
                     native_path,
@@ -347,10 +410,9 @@ impl PqfileApp {
                 );
             }
             Err(e) => {
-                self.seal_status = OpStatus::Err(e.to_string());
+                self.sealed.seal_status = OpStatus::Err(e.to_string());
             }
         }
-        self.seal_sender_identity_passphrase.zeroize();
     }
 
     // ── Unseal ────────────────────────────────────────────────────────────
@@ -374,7 +436,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Your decryption private key (privkey.pem)",
-                &mut self.unseal_privkey,
+                &mut self.sealed.unseal_privkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -383,8 +445,8 @@ impl PqfileApp {
             pp_submitted |= passphrase_row(
                 ui,
                 "Decryption key passphrase:",
-                &mut self.unseal_privkey_passphrase,
-                &mut self.unseal_privkey_passphrase_visible,
+                &mut self.sealed.unseal_privkey_passphrase,
+                &mut self.sealed.unseal_privkey_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -392,7 +454,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Your identity private key (identity_privkey.pem)",
-                &mut self.unseal_identity_key,
+                &mut self.sealed.unseal_identity_key,
                 "PEM",
                 &["pem"],
                 dark,
@@ -401,8 +463,8 @@ impl PqfileApp {
             pp_submitted |= passphrase_row(
                 ui,
                 "Identity key passphrase:",
-                &mut self.unseal_identity_passphrase,
-                &mut self.unseal_identity_passphrase_visible,
+                &mut self.sealed.unseal_identity_passphrase,
+                &mut self.sealed.unseal_identity_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -410,7 +472,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Sender's identity public key (identity_pubkey.pem)",
-                &mut self.unseal_sender_identity_pubkey,
+                &mut self.sealed.unseal_sender_identity_pubkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -419,7 +481,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Sealed file (.pqf)",
-                &mut self.unseal_input,
+                &mut self.sealed.unseal_input,
                 "PQF",
                 &["pqf"],
                 dark,
@@ -427,10 +489,10 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.unseal_privkey.loaded()
-            && self.unseal_identity_key.loaded()
-            && self.unseal_sender_identity_pubkey.loaded()
-            && self.unseal_input.loaded();
+        let ready = self.sealed.unseal_privkey.loaded()
+            && self.sealed.unseal_identity_key.loaded()
+            && self.sealed.unseal_sender_identity_pubkey.loaded()
+            && self.sealed.unseal_input.loaded();
         crate::widgets::action_button(ui, "🔓  Unseal", 180.0, ready, pp_submitted, dark, || {
             self.do_unseal();
         });
@@ -438,12 +500,12 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::widgets::reveal_button_if_ok(
             ui,
-            &self.unseal_status,
-            &self.unseal_output_path,
+            &self.sealed.unseal_status,
+            &self.sealed.unseal_output_path,
             dark,
         );
 
-        if let OpStatus::Err(m) = &self.unseal_status {
+        if let OpStatus::Err(m) = &self.sealed.unseal_status {
             if m.contains("authentication failed") {
                 ui.add_space(4.0);
                 ui.label(
@@ -457,63 +519,62 @@ impl PqfileApp {
             }
         }
 
-        show_status(ui, &self.unseal_status, dark);
+        show_status(ui, &self.sealed.unseal_status, dark);
     }
 
-    fn do_unseal(&mut self) {
+    pub(crate) fn do_unseal(&mut self) {
+        if self.pq_only_active() {
+            self.sealed.unseal_status = OpStatus::Err(crate::pq_policy::refusal(
+                crate::pq_policy::SEALED_SENDER_REASON,
+            ));
+            return;
+        }
         let priv_pem = match self
+            .sealed
             .unseal_privkey
             .as_str()
             .map(|s| zeroize::Zeroizing::new(s.to_owned()))
         {
             Some(s) => s,
             None => {
-                self.unseal_status =
+                self.sealed.unseal_status =
                     OpStatus::Err("Load your decryption private key first.".to_owned());
                 return;
             }
         };
-        let identity_sk_pem = match self.unseal_identity_key.as_str().map(str::to_owned) {
+        let identity_sk_pem = match self.sealed.unseal_identity_key.as_str().map(str::to_owned) {
             Some(s) => s,
             None => {
-                self.unseal_status =
+                self.sealed.unseal_status =
                     OpStatus::Err("Load your identity private key first.".to_owned());
                 return;
             }
         };
         let sender_identity_pk_pem = match self
+            .sealed
             .unseal_sender_identity_pubkey
             .as_str()
             .map(str::to_owned)
         {
             Some(s) => s,
             None => {
-                self.unseal_status =
+                self.sealed.unseal_status =
                     OpStatus::Err("Load the sender's identity public key first.".to_owned());
                 return;
             }
         };
-        let data = match self.unseal_input.data.clone() {
+        let data = match self.sealed.unseal_input.data.clone() {
             Some(d) => d,
             None => {
-                self.unseal_status = OpStatus::Err("Choose a sealed .pqf file first.".to_owned());
+                self.sealed.unseal_status =
+                    OpStatus::Err("Choose a sealed .pqf file first.".to_owned());
                 return;
             }
         };
-        let passphrase = if self.unseal_privkey_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.unseal_privkey_passphrase).clone(),
-            ))
-        };
-        let identity_passphrase = if self.unseal_identity_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.unseal_identity_passphrase).clone(),
-            ))
-        };
+        let passphrase =
+            crate::widgets::take_passphrase(&mut self.sealed.unseal_privkey_passphrase);
+        let identity_passphrase =
+            crate::widgets::take_passphrase(&mut self.sealed.unseal_identity_passphrase);
 
         match sealed_sender::unseal_bytes(
             &priv_pem,
@@ -525,14 +586,15 @@ impl PqfileApp {
         ) {
             Ok(plaintext) => {
                 let out_name = self
+                    .sealed
                     .unseal_input
                     .name
                     .strip_suffix(".pqf")
-                    .unwrap_or(&self.unseal_input.name)
+                    .unwrap_or(&self.sealed.unseal_input.name)
                     .to_owned();
                 #[cfg(not(target_arch = "wasm32"))]
                 let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.unseal_input.path.as_deref(),
+                    self.sealed.unseal_input.path.as_deref(),
                     &out_name,
                     &self.settings.output_dir,
                     |p| p.with_extension(""),
@@ -541,11 +603,11 @@ impl PqfileApp {
                 let native_path: Option<std::path::PathBuf> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    self.unseal_output_path = native_path
+                    self.sealed.unseal_output_path = native_path
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
                 }
-                self.unseal_status = save_result(
+                self.sealed.unseal_status = save_result(
                     &out_name,
                     &plaintext,
                     native_path,
@@ -553,10 +615,8 @@ impl PqfileApp {
                 );
             }
             Err(e) => {
-                self.unseal_status = OpStatus::Err(e.to_string());
+                self.sealed.unseal_status = OpStatus::Err(e.to_string());
             }
         }
-        self.unseal_privkey_passphrase.zeroize();
-        self.unseal_identity_passphrase.zeroize();
     }
 }

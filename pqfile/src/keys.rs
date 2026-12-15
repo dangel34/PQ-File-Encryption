@@ -366,98 +366,29 @@ fn derive_public_pem_from_private(
     priv_pem: &str,
     passphrase: Option<&str>,
 ) -> Result<String, PqfileError> {
-    use crate::format::HYBRID_SEED_LEN_768;
-    use crate::kem_backend::{ActiveKemBackend, KemBackend, KemSize};
-    use crate::passphrase;
+    use crate::privkey::{kem_public_key_bytes, with_kem_seed, HardwareKeys};
     use pem::Pem;
-    use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-    use zeroize::Zeroizing;
 
-    let parsed =
-        crate::secret_pem::parse(priv_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
-
-    match parsed.tag() {
-        t if t == PRIV_TAG_512 || t == PRIV_ENC_TAG_512 => {
-            let seed = load_seed_64(t, parsed.contents(), passphrase)?;
-            let s: &[u8; 64] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad_len(64, seed.len()))?;
-            let ek_bytes = ActiveKemBackend::ek_from_seed(KemSize::Kem512, s);
-            Ok(pem::encode(&Pem::new(PUB_TAG_512, ek_bytes)))
-        }
-        t if t == PRIV_TAG || t == PRIV_ENC_TAG => {
-            let seed = load_seed_64(t, parsed.contents(), passphrase)?;
-            let s: &[u8; 64] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad_len(64, seed.len()))?;
-            let ek_bytes = ActiveKemBackend::ek_from_seed(KemSize::Kem768, s);
-            Ok(pem::encode(&Pem::new(PUB_TAG, ek_bytes)))
-        }
-        t if t == PRIV_TAG_1024 || t == PRIV_ENC_TAG_1024 => {
-            let seed = load_seed_64(t, parsed.contents(), passphrase)?;
-            let s: &[u8; 64] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad_len(64, seed.len()))?;
-            let ek_bytes = ActiveKemBackend::ek_from_seed(KemSize::Kem1024, s);
-            Ok(pem::encode(&Pem::new(PUB_TAG_1024, ek_bytes)))
-        }
-        t if t == PRIV_TAG_HYBRID_768 || t == PRIV_ENC_TAG_HYBRID_768 => {
-            let seed: Zeroizing<Vec<u8>> = if t == PRIV_ENC_TAG_HYBRID_768 {
-                let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-                Zeroizing::new(passphrase::decrypt_hybrid_seed(parsed.contents(), pp)?.to_vec())
-            } else {
-                if parsed.contents().len() != HYBRID_SEED_LEN_768 {
-                    return Err(bad_len(HYBRID_SEED_LEN_768, parsed.contents().len()));
-                }
-                Zeroizing::new(parsed.contents().to_vec())
+    with_kem_seed(
+        priv_pem,
+        passphrase,
+        HardwareKeys::Reject,
+        |tag, _| PqfileError::InvalidPem(format!("unrecognised private key tag: {tag}")),
+        |variant, seed| {
+            let tag = match variant {
+                KEM_VARIANT_512 => PUB_TAG_512,
+                KEM_VARIANT_768 => PUB_TAG,
+                KEM_VARIANT_1024 => PUB_TAG_1024,
+                KEM_VARIANT_HYBRID_768 => PUB_TAG_HYBRID_768,
+                KEM_VARIANT_XWING => PUB_TAG_XWING,
+                v => return Err(PqfileError::UnsupportedKem(v)),
             };
-            let x25519_sk = X25519StaticSecret::from(<[u8; 32]>::try_from(&seed[..32]).unwrap());
-            let x25519_pk = X25519PublicKey::from(&x25519_sk);
-            let ml_s: &[u8; 64] = seed[32..]
-                .try_into()
-                .map_err(|_| bad_len(64, seed.len() - 32))?;
-            let ml_ek = ActiveKemBackend::ek_from_seed(KemSize::Kem768, ml_s);
-            let mut pub_bytes = Vec::new();
-            pub_bytes.extend_from_slice(x25519_pk.as_bytes());
-            pub_bytes.extend_from_slice(&ml_ek);
-            Ok(pem::encode(&Pem::new(PUB_TAG_HYBRID_768, pub_bytes)))
-        }
-        t if t == PRIV_TAG_XWING || t == PRIV_ENC_TAG_XWING => {
-            let ek_bytes = if t == PRIV_ENC_TAG_XWING {
-                let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-                let seed = passphrase::decrypt_xwing_seed(parsed.contents(), pp)?;
-                crate::xwing::ek_bytes_from_seed(seed.as_slice())?
-            } else {
-                crate::xwing::ek_bytes_from_seed(parsed.contents())?
-            };
-            Ok(pem::encode(&Pem::new(PUB_TAG_XWING, ek_bytes)))
-        }
-        tag => Err(PqfileError::InvalidPem(format!(
-            "unrecognised private key tag: {tag}"
-        ))),
-    }
-}
-
-fn load_seed_64(
-    tag: &str,
-    body: &[u8],
-    passphrase: Option<&str>,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, PqfileError> {
-    use crate::passphrase;
-    use zeroize::Zeroizing;
-
-    if tag == PRIV_ENC_TAG_512 || tag == PRIV_ENC_TAG || tag == PRIV_ENC_TAG_1024 {
-        let pp = passphrase.ok_or(PqfileError::PassphraseRequired)?;
-        Ok(Zeroizing::new(passphrase::decrypt_seed(body, pp)?.to_vec()))
-    } else {
-        if body.len() != 64 {
-            return Err(bad_len(64, body.len()));
-        }
-        Ok(Zeroizing::new(body.to_vec()))
-    }
+            Ok(pem::encode(&Pem::new(
+                tag,
+                kem_public_key_bytes(variant, seed)?,
+            )))
+        },
+    )
 }
 
 fn bad_len(expected: usize, got: usize) -> PqfileError {
@@ -466,6 +397,59 @@ fn bad_len(expected: usize, got: usize) -> PqfileError {
 
 #[cfg(test)]
 mod tests {
+    /// Pins `derive_public_pem_from_private`'s behaviour for every
+    /// private-key fixture (see `crate::privkey::fixtures`).
+    #[test]
+    fn derive_public_pem_loader_characterization() {
+        use crate::privkey::fixtures::{check, outcome};
+        check(DERIVE_PUB_EXPECTED, |c| {
+            outcome(derive_public_pem_from_private(&c.pem, c.passphrase), |p| {
+                format!("pub-match={}", c.expect_pub.as_deref() == Some(p.as_str()))
+            })
+        });
+    }
+
+    const DERIVE_PUB_EXPECTED: &[(&str, &str)] = &[
+        ("plain-512", "ok:pub-match=true"),
+        ("plain-768", "ok:pub-match=true"),
+        ("plain-1024", "ok:pub-match=true"),
+        ("plain-hybrid", "ok:pub-match=true"),
+        ("plain-xwing", "ok:pub-match=true"),
+        ("plain-768-passphrase-ignored", "ok:pub-match=true"),
+        ("enc-512", "ok:pub-match=true"),
+        ("enc-768", "ok:pub-match=true"),
+        ("enc-1024", "ok:pub-match=true"),
+        ("enc-hybrid", "ok:pub-match=true"),
+        ("enc-xwing", "ok:pub-match=true"),
+        ("enc-768-no-passphrase", "PassphraseRequired"),
+        ("enc-hybrid-no-passphrase", "PassphraseRequired"),
+        ("enc-xwing-no-passphrase", "PassphraseRequired"),
+        ("enc-768-wrong-passphrase", "WrongPassphrase"),
+        ("enc-hybrid-wrong-passphrase", "WrongPassphrase"),
+        ("enc-xwing-wrong-passphrase", "WrongPassphrase"),
+        ("legacy-512", "LegacyKeyFormat"),
+        ("legacy-768", "LegacyKeyFormat"),
+        ("legacy-1024", "LegacyKeyFormat"),
+        ("legacy-hybrid", "LegacyKeyFormat"),
+        ("legacy-768-wrong-passphrase", "WrongPassphrase"),
+        ("legacy-xwing", "WrongPassphrase"),
+        ("corrupt-base64", "InvalidPem(\"invalid data: Invalid symbol 33, offset 0.\")"),
+        ("not-pem", "InvalidPem(\"malformedframing\")"),
+        ("public-key-pem", "InvalidPem(\"unrecognised private key tag: ML-KEM-768 PUBLIC KEY\")"),
+        ("signing-key-tag", "InvalidPem(\"unrecognised private key tag: ML-DSA-65 PRIVATE KEY\")"),
+        ("hw-signing-stub", "InvalidPem(\"unrecognised private key tag: ML-DSA-65 HARDWARE SIGNING KEY REFERENCE\")"),
+        ("hw-kem-stub-garbage", "InvalidPem(\"unrecognised private key tag: ML-KEM-768 HARDWARE KEY REFERENCE\")"),
+        ("short-768", "InvalidKeyLength { expected: 64, got: 63 }"),
+        ("long-512", "InvalidKeyLength { expected: 64, got: 65 }"),
+        ("short-1024", "InvalidKeyLength { expected: 64, got: 10 }"),
+        ("short-hybrid", "InvalidKeyLength { expected: 96, got: 95 }"),
+        ("short-xwing", "InvalidKeyLength { expected: 32, got: 31 }"),
+        ("long-xwing", "InvalidKeyLength { expected: 32, got: 33 }"),
+        ("enc-768-short-body", "InvalidKeyLength { expected: 108, got: 50 }"),
+        ("enc-hybrid-short-body", "InvalidKeyLength { expected: 140, got: 50 }"),
+        ("enc-xwing-short-body", "InvalidKeyLength { expected: 76, got: 50 }"),
+    ];
+
     use super::*;
     use crate::keygen::{keygen_bytes, keygen_bytes_hybrid_768};
     use crate::sign::sign_keygen_bytes;

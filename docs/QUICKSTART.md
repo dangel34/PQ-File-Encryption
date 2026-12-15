@@ -26,7 +26,7 @@ sha256sum --check --ignore-missing checksums.txt
 
 ### Build from source
 
-Requires Rust 1.74 or later.
+Requires a recent stable Rust: 1.89 or later for the library and CLI (set by `ml-kem`), 1.95 or later for the GUI (set by `eframe`).
 
 ```
 git clone https://github.com/dangel34/PQ-File-Encryption
@@ -124,16 +124,24 @@ pqfile inspect secret.txt.pqf
 ```
 
 ```
-Magic:              PQFL
-Version:            0x85
-KEM variant:        768
-Nonce:              a3f09c12de87b64c01e5a920
-Original file size: 2048 bytes
-Chunk size:         16384
-Auth. header:       yes
+Format:              v5 (configurable chunk)
+Auth. header:        yes
+KEM:                 ML-KEM-768
+Chunk size:          16384 bytes
+Original size:       2048 bytes
+
+Checks
+Header validity:     OK
+Recipients:          single
+
+Raw header
+Magic:               PQFL
+Version (hex):       0x85
+KEM variant:         768
+Nonce:               86a4dd90deef0e7d00000000
 ```
 
-Small files (under 1 MiB) now use a 16 KiB chunk size automatically when no `--chunk-size` flag is given, producing v5 format. Pass `--chunk-size 65536` to force v3. The high bit of the version byte (`0x85` = v5 layout) marks an authenticated header; files written by pqfile 4.2.4 and earlier show the plain version byte and `Auth. header: no`.
+Small files (under 1 MiB) now use a 16 KiB chunk size automatically when no `--chunk-size` flag is given, producing v5 format. Pass `--chunk-size 65536` to force v3. The high bit of the version byte (`0x85` = v5 layout) marks an authenticated header; files written by pqfile 4.2.4 and earlier show the plain version byte and `Auth. header: no`. Lines marked `WARNING:` (no recipient anonymity, a distrusted algorithm, a passphrase file's KDF cost above the default decrypt ceiling) are worth acting on.
 
 ### 5. Diagnose a key or ciphertext file
 
@@ -155,13 +163,24 @@ pqfile doctor secret.txt.pqf
 ```
 
 ```
-File:         secret.txt.pqf
-Type:         .pqf ciphertext
-Version:      0x05
-KEM info:     ML-KEM-768
-Orig size:    2048 bytes
-Header:       valid
+Format:              v5 (configurable chunk)
+Auth. header:        yes
+KEM:                 ML-KEM-768
+Chunk size:          16384 bytes
+Original size:       2048 bytes
+
+Checks
+Header validity:     OK
+Recipients:          single
+
+Raw header
+Magic:               PQFL
+Version (hex):       0x85
+KEM variant:         768
+Nonce:               86a4dd90deef0e7d00000000
 ```
+
+On a `.pqf` file, `doctor` prints the same report as `pqfile inspect`.
 
 Use `--json` for machine-readable output.
 
@@ -237,7 +256,7 @@ After `trunk build --release` inside `pqfile-gui/`, the `dist/` folder is a self
 
 ### Self-hosted (automated via CI)
 
-Running `bump-version.ps1` pushes a version tag, which triggers `.github/workflows/release.yml`. After the GitHub release is created, a deploy job runs on the self-hosted Raspberry Pi runner: it downloads the already-built WASM artifact and rsyncs it to `/var/www/pqfile/` with `--delete`. See [NGINX_DEPLOYMENT.md](NGINX_DEPLOYMENT.md) for the nginx configuration.
+Running `bump-version.ps1` pushes a version tag, which triggers `.github/workflows/release.yml`. When that GitHub release is published, the `deploy` job in `.github/workflows/publish.yml` runs on the self-hosted Raspberry Pi runner: it downloads the already-built WASM artifact and rsyncs it to `/var/www/pqfile/` with `--delete`. See [NGINX_DEPLOYMENT.md](NGINX_DEPLOYMENT.md) for the nginx configuration.
 
 ### Cloudflare Pages / Netlify / Vercel
 

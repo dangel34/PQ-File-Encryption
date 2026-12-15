@@ -1,9 +1,26 @@
 # Deploying pqfile on Ubuntu + nginx under a subdomain
 
 This guide covers a full production deployment of the pqfile web GUI on an Ubuntu server
-running nginx, with hardened TLS, privacy-preserving logging, and security headers tuned
-for WebAssembly. All cryptographic operations run entirely in the visitor's browser; no
+running nginx, with privacy-preserving logging and security headers tuned for
+WebAssembly. All cryptographic operations run entirely in the visitor's browser; no
 file data or key material is ever transmitted to the server.
+
+**The nginx config itself is not reproduced here.** The version-controlled files in
+[`nginx/`](../nginx/) are the only copy: the site config `nginx/sites-available/pqfile`
+plus the header snippets in `nginx/snippets/`. They are exactly what the live
+`pqfile.nappi.work` server runs (the `deploy` job in `.github/workflows/publish.yml`
+installs them on every release, see [`nginx/README.md`](../nginx/README.md)). Copy those
+files rather than retyping directives from a guide, so your security headers and cache
+policy stay identical to production.
+
+Two TLS topologies are covered:
+
+- **A. Cloudflare Tunnel (what production uses, and what `nginx/` is written for).**
+  nginx listens on `127.0.0.1:80` only, `cloudflared` carries traffic in from the
+  Cloudflare edge, and TLS terminates at Cloudflare. No inbound ports other than SSH
+  need to be open, and sections 3 and 4 (certbot, DH parameters) do not apply.
+- **B. TLS on the origin with Let's Encrypt.** nginx is exposed directly on ports 80
+  and 443. Section 5.3 lists the only changes to make to the repo's site config.
 
 ---
 
@@ -21,7 +38,9 @@ file data or key material is ever transmitted to the server.
 
 ### Firewall (ufw)
 
-Allow only SSH, HTTP (for the ACME challenge), and HTTPS. Drop everything else.
+Allow only SSH, HTTP (for the ACME challenge), and HTTPS. Drop everything else. With
+topology A (Cloudflare Tunnel), skip the two `80/tcp` and `443/tcp` rules: `cloudflared`
+makes an outbound connection, so nginx never needs to be reachable from outside.
 
 ```bash
 sudo ufw default deny incoming
@@ -118,7 +137,7 @@ AppArmor checks the symlink target path, so both directories must be explicitly 
 
 ---
 
-## 3. Obtain a TLS certificate with Certbot
+## 3. Obtain a TLS certificate with Certbot (topology B only)
 
 ```bash
 sudo apt install certbot python3-certbot-nginx -y
@@ -148,7 +167,7 @@ sudo systemctl enable --now certbot.timer
 
 ---
 
-## 4. Generate strong DH parameters
+## 4. Generate strong DH parameters (topology B only)
 
 This is used by TLS 1.2 DHE cipher suites. Only needs to be done once per server.
 
@@ -163,43 +182,126 @@ ensures forward secrecy for any TLS 1.2 clients.
 
 ## 5. Configure nginx
 
-### Global hardening options
+### 5.1 Global settings the site config expects
 
-Add to the `http {}` block in `/etc/nginx/nginx.conf` (or create
-`/etc/nginx/conf.d/security.conf`):
+`nginx/sites-available/pqfile` references two names that must be defined once in the
+`http {}` block of `/etc/nginx/nginx.conf` (or a file in `/etc/nginx/conf.d/`): the
+`general` rate-limit zone (`limit_req zone=general burst=50 nodelay;`) and the
+`cloudflare` log format (`access_log /var/log/nginx/access.log cloudflare;`). These are
+server-wide settings and are not version-controlled; `nginx -t` fails until both exist.
+Example definitions (pick your own rate; the names must match):
 
 ```nginx
 # Hide nginx version from headers and error pages
 server_tokens off;
 
-# Rate-limiting zone shared across all virtual hosts
-limit_req_zone $binary_remote_addr zone=pqfile_limit:10m rate=20r/m;
+# Rate-limiting zone referenced by the site config as zone=general
+limit_req_zone $binary_remote_addr zone=general:10m rate=20r/s;
 
-# Privacy: anonymize the last octet of IPv4 and last 80 bits of IPv6 before logging
-# Replace the default log_format with one that strips the identifying portion of the IP.
-log_format privacy '$remote_addr_anon - $remote_user [$time_local] '
-                   '"$request" $status $body_bytes_sent '
-                   '"$http_referer" "$http_user_agent"';
-
+# Privacy: anonymize the last octet of IPv4 and the last 80 bits of IPv6 before logging.
+# Referenced by the site config as the "cloudflare" format.
 map $remote_addr $remote_addr_anon {
     ~(?P<ip>\d+\.\d+\.\d+)\.    $ip.0;
     ~(?P<ip>[^:]+:[^:]+):        $ip::;
     default                      0.0.0.0;
 }
+
+log_format cloudflare '$remote_addr_anon - $remote_user [$time_local] '
+                      '"$request" $status $body_bytes_sent '
+                      '"$http_referer" "$http_user_agent"';
 ```
 
-### Virtual host configuration
+Behind Cloudflare (topology A), `$remote_addr` is the edge or tunnel address unless you
+also restore the visitor address with nginx's realip module (`set_real_ip_from` for the
+ranges in `nginx/snippets/cloudflare-ips.conf` plus `real_ip_header CF-Connecting-IP;`).
+Without it, the rate limit and the logs see Cloudflare, not visitors.
 
-Create `/etc/nginx/sites-available/pqfile`:
+Make sure `/etc/nginx/mime.types` maps `application/wasm` to `.wasm` (stock Ubuntu
+nginx does); browsers refuse to stream-compile WebAssembly served with any other type.
+
+### 5.2 Install the site config and snippets
+
+From a checkout of this repository, on the server:
+
+```bash
+sudo install -m 0644 nginx/snippets/security-headers-pqfile.conf /etc/nginx/snippets/security-headers-pqfile.conf
+sudo install -m 0644 nginx/snippets/wasm-headers.conf            /etc/nginx/snippets/wasm-headers.conf
+sudo install -m 0644 nginx/snippets/cloudflare-ips.conf          /etc/nginx/snippets/cloudflare-ips.conf
+sudo install -m 0644 nginx/sites-available/pqfile                /etc/nginx/sites-available/pqfile
+sudo ln -sf /etc/nginx/sites-available/pqfile /etc/nginx/sites-enabled/pqfile
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+These are the same commands the release `deploy` job runs. Edit `server_name` (and
+`root`, if you use a different web root) in your installed copy if you are not deploying
+`pqfile.nappi.work`. What the files do, in brief (the comments in each file are the
+detailed reference):
+
+- `snippets/security-headers-pqfile.conf`: HSTS, `X-Frame-Options`,
+  `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy` and the
+  Content-Security-Policy, kept in sync with the `<meta>` CSP backstop in
+  `pqfile-gui/index.html`.
+- `snippets/wasm-headers.conf`: COOP and COEP, which make the page cross-origin
+  isolated so the threaded WASM code paths can use `SharedArrayBuffer`.
+- `snippets/cloudflare-ips.conf`: allows only Cloudflare's published ranges and
+  `127.0.0.1` (the tunnel), denies everything else.
+- `sites-available/pqfile`: re-`include`s both header snippets in **every** location
+  that sets its own `Cache-Control`, because nginx drops inherited `add_header`
+  directives in such a block. `index.html`, `sw.js` and `bootstrap.js` are served
+  `no-cache, must-revalidate`; only the content-hashed `.wasm`/`.js` output and static
+  assets get the one-year `immutable` cache. The dotfile deny comes before the
+  static-file regex locations so `/.env.js` cannot slip through as a cached asset.
+
+The deploy job and `nginx/README.md` also cover the sudoers entry a self-hosted runner
+needs to keep these files in sync automatically.
+
+### 5.3 Topology B: terminate TLS on the origin
+
+Make these changes to your installed copy of `sites-available/pqfile` and nothing else,
+so the header snippets and cache policy stay identical to production:
+
+1. Replace `listen 127.0.0.1:80;` with the TLS listener and settings below.
+2. Remove `include snippets/cloudflare-ips.conf;` (it would deny every visitor that
+   does not arrive through Cloudflare).
+3. Add the port-80 redirect server block below.
 
 ```nginx
-# Redirect all HTTP to HTTPS
+# Inside the existing server { } block, in place of `listen 127.0.0.1:80;`
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+
+ssl_certificate         /etc/letsencrypt/live/pqfile.example.com/fullchain.pem;
+ssl_certificate_key     /etc/letsencrypt/live/pqfile.example.com/privkey.pem;
+ssl_trusted_certificate /etc/letsencrypt/live/pqfile.example.com/chain.pem;
+
+# TLS 1.2 and 1.3 only; modern AEAD suites
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:'
+            'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:'
+            'ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:'
+            'DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384';
+ssl_prefer_server_ciphers off;  # let clients pick; TLS 1.3 ignores this anyway
+ssl_dhparam /etc/nginx/dhparam.pem;
+
+ssl_session_timeout 1d;
+ssl_session_cache shared:SSL:10m;
+ssl_session_tickets off;        # tickets require careful key rotation
+
+# OCSP stapling
+ssl_stapling on;
+ssl_stapling_verify on;
+resolver 1.1.1.1 8.8.8.8 valid=300s;
+resolver_timeout 5s;
+```
+
+```nginx
+# Separate server block: HTTP only answers the ACME challenge and redirects.
 server {
     listen 80;
     listen [::]:80;
     server_name pqfile.example.com;
 
-    # Only allow the ACME challenge through on port 80
     location /.well-known/acme-challenge/ {
         root /var/www/certbot;
     }
@@ -208,171 +310,11 @@ server {
         return 301 https://$host$request_uri;
     }
 }
-
-# HTTPS - the main site
-server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
-    server_name pqfile.example.com;
-
-    # ----------------------------------------------------------------
-    # TLS
-    # ----------------------------------------------------------------
-    ssl_certificate     /etc/letsencrypt/live/pqfile.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/pqfile.example.com/privkey.pem;
-    ssl_trusted_certificate /etc/letsencrypt/live/pqfile.example.com/chain.pem;
-
-    # TLS 1.2 and 1.3 only; disable 1.0 and 1.1
-    ssl_protocols TLSv1.2 TLSv1.3;
-
-    # Modern cipher suite - prefer ECDHE, disable RC4, 3DES, NULL
-    ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:'
-                'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:'
-                'ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:'
-                'DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384';
-    ssl_prefer_server_ciphers off;  # let clients pick; TLS 1.3 ignores this anyway
-
-    ssl_dhparam /etc/nginx/dhparam.pem;
-
-    # Session resumption - safe with modern TLS
-    ssl_session_timeout 1d;
-    ssl_session_cache shared:SSL:10m;
-    ssl_session_tickets off;        # disable; tickets require careful key rotation
-
-    # OCSP stapling - server fetches and caches the revocation response
-    ssl_stapling on;
-    ssl_stapling_verify on;
-    resolver 1.1.1.1 8.8.8.8 valid=300s;
-    resolver_timeout 5s;
-
-    # ----------------------------------------------------------------
-    # Document root
-    # ----------------------------------------------------------------
-    root /var/www/pqfile;
-    index index.html;
-
-    # ----------------------------------------------------------------
-    # Logging - anonymized IP, no query strings in the referer
-    # ----------------------------------------------------------------
-    access_log /var/log/nginx/pqfile_access.log privacy;
-    error_log  /var/log/nginx/pqfile_error.log warn;
-
-    # ----------------------------------------------------------------
-    # Rate limiting
-    # ----------------------------------------------------------------
-    limit_req zone=pqfile_limit burst=30 nodelay;
-
-    # ----------------------------------------------------------------
-    # Security headers
-    # ----------------------------------------------------------------
-
-    # HSTS - tell browsers to use HTTPS for 1 year, include subdomains,
-    # and submit to the preload list if you want.
-    # Remove "preload" if you are not ready to commit the whole domain.
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
-
-    # Prevent the page from being framed (clickjacking protection)
-    add_header X-Frame-Options "DENY" always;
-
-    # Prevent MIME-type sniffing
-    add_header X-Content-Type-Options "nosniff" always;
-
-    # Do not send Referer header when navigating away
-    add_header Referrer-Policy "no-referrer" always;
-
-    # Permissions Policy - disable browser features the app does not need
-    add_header Permissions-Policy
-        "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=()"
-        always;
-
-    # Cross-Origin headers required for SharedArrayBuffer (used by egui for threading)
-    # These also isolate the page from cross-origin data leaks (Spectre mitigations).
-    add_header Cross-Origin-Opener-Policy "same-origin" always;
-    add_header Cross-Origin-Embedder-Policy "require-corp" always;
-
-    # Content Security Policy
-    # 'wasm-unsafe-eval' is required for WebAssembly instantiation (Chrome 95+, Firefox 102+).
-    # 'unsafe-inline' on style-src covers any inline styles injected by the egui/trunk runtime.
-    # data: on img-src covers canvas data-URI exports used by egui for textures.
-    # No 'unsafe-eval' - only the narrower 'wasm-unsafe-eval' is granted.
-    add_header Content-Security-Policy
-        "default-src 'self'; "
-        "script-src 'self' 'wasm-unsafe-eval'; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; "
-        "connect-src 'self'; "
-        "worker-src 'self'; "
-        "frame-ancestors 'none'; "
-        "form-action 'self'; "
-        "base-uri 'self';"
-        always;
-
-    # ----------------------------------------------------------------
-    # MIME type for WebAssembly (ensures correct Content-Type header)
-    # ----------------------------------------------------------------
-    include mime.types;
-    types {
-        application/wasm wasm;
-    }
-
-    # ----------------------------------------------------------------
-    # Pre-compressed asset serving
-    # Serve .gz / .br files produced by the release workflow instead of
-    # the uncompressed originals when the client accepts the encoding.
-    # Requires: libnginx-mod-http-brotli-static (installed in step 2)
-    # ----------------------------------------------------------------
-    gzip_static on;
-    brotli_static on;
-
-    # ----------------------------------------------------------------
-    # Static file caching
-    # ----------------------------------------------------------------
-
-    # Cache .wasm and .js assets aggressively - trunk hashes filenames on release builds
-    location ~* \.(wasm|js)$ {
-        expires 1y;
-        add_header Cache-Control "public, immutable";
-        # Re-declare security headers - add_header does not inherit inside location blocks
-        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
-        add_header X-Frame-Options "DENY" always;
-        add_header X-Content-Type-Options "nosniff" always;
-        add_header Cross-Origin-Opener-Policy "same-origin" always;
-        add_header Cross-Origin-Embedder-Policy "require-corp" always;
-    }
-
-    # HTML: no cache - always fetch the latest index.html
-    location = /index.html {
-        expires -1;
-        add_header Cache-Control "no-store, no-cache, must-revalidate";
-        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
-        add_header X-Frame-Options "DENY" always;
-        add_header X-Content-Type-Options "nosniff" always;
-        add_header Cross-Origin-Opener-Policy "same-origin" always;
-        add_header Cross-Origin-Embedder-Policy "require-corp" always;
-    }
-
-    # ----------------------------------------------------------------
-    # SPA fallback - serve index.html for any unknown path
-    # ----------------------------------------------------------------
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-
-    # Block access to hidden files (e.g. .git, .env)
-    location ~ /\. {
-        deny all;
-    }
-}
 ```
 
-Enable the site and verify the configuration:
-
-```bash
-sudo ln -s /etc/nginx/sites-available/pqfile /etc/nginx/sites-enabled/
-sudo nginx -t
-sudo systemctl reload nginx
-```
+Run `sudo nginx -t && sudo systemctl reload nginx` afterwards. Keep these edits out of
+the repo's `nginx/` directory: the deploy job would push them to the Cloudflare-fronted
+production server.
 
 ---
 
@@ -455,10 +397,22 @@ Expected headers:
 
 ```
 HTTP/2 200
-strict-transport-security: max-age=31536000; includeSubDomains; preload
+strict-transport-security: max-age=63072000; includeSubDomains; preload
 x-frame-options: DENY
 x-content-type-options: nosniff
 content-security-policy: default-src 'self'; ...
+```
+
+The values come from `nginx/snippets/security-headers-pqfile.conf`; compare against that
+file rather than this example if they differ. Check the cache policy too: `index.html`,
+`sw.js` and `bootstrap.js` must return `cache-control: no-cache, must-revalidate`, and a
+hashed `.wasm` file `public, max-age=31536000, immutable`, each still carrying the
+security headers:
+
+```bash
+for p in / /index.html /sw.js /bootstrap.js; do
+  echo "== $p"; curl -sI "https://pqfile.example.com$p" | grep -iE "cache-control|content-security|cross-origin"
+done
 ```
 
 ### Security headers grade
@@ -469,10 +423,12 @@ audit. The configuration above should produce an A or A+ rating.
 ### Check rate limiting
 
 ```bash
-for i in $(seq 1 35); do curl -s -o /dev/null -w "%{http_code}\n" https://pqfile.example.com/; done
+for i in $(seq 1 80); do curl -s -o /dev/null -w "%{http_code}\n" https://pqfile.example.com/; done
 ```
 
-Requests beyond the burst limit should receive `503`.
+Requests beyond the burst allowance (`burst=50` in the site config, on top of the rate
+you set for the `general` zone) should receive `503`. Behind Cloudflare this only works
+per visitor if the realip settings from section 5.1 are in place.
 
 ---
 
@@ -502,12 +458,14 @@ sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 ## 11. Redeploying after a code update
 
 If the self-hosted GitHub Actions runner is configured for this repository, deployment is
-**automatic**: running `bump-version.ps1` pushes a version tag, which triggers
-`.github/workflows/release.yml`. After the GitHub release is created, a deploy job runs on
-the self-hosted runner. It downloads the WASM artifact built earlier in the same workflow,
-rsyncs it to `/var/www/pqfile/` with `--delete`, and purges the Cloudflare cache
-(`purge_everything`) so visitors immediately receive the new build rather than a stale
-cached copy.
+**automatic**. Running `bump-version.ps1` pushes a version tag, which triggers
+`.github/workflows/release.yml` to build the artifacts and open a *draft* release. When a
+maintainer publishes that release, the `deploy` job in `.github/workflows/publish.yml`
+runs on the self-hosted runner: it downloads `pqfile-web.tar.gz` from the release,
+verifies the cosign signature on `checksums.txt` and the tarball's hash, rsyncs it to
+`/var/www/pqfile/` with `--delete`, installs the `nginx/` config (reloading only if
+`nginx -t` passes), and purges the Cloudflare cache (`purge_everything`) so visitors
+immediately receive the new build rather than a stale cached copy.
 
 For manual redeployment (e.g. if the runner is offline or you are deploying from a different
 machine):
@@ -531,7 +489,8 @@ curl -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cac
   --data '{"purge_everything":true}'
 ```
 
-No nginx reload is required; only static files change.
+No nginx reload is required unless `nginx/` changed; in that case repeat the install
+commands from section 5.2.
 
 ---
 
@@ -540,7 +499,7 @@ No nginx reload is required; only static files change.
 - **No file data leaves the browser.** All encryption, decryption, and key generation
   runs inside the WebAssembly module. The nginx server only serves static assets; it
   never sees plaintext files or private keys.
-- **Access logs anonymize client IPs.** The `privacy` log format defined above zeroes
+- **Access logs anonymize client IPs.** The example `cloudflare` log format in section 5.1 zeroes
   the last octet of IPv4 addresses and the last 80 bits of IPv6 addresses before writing
   to disk. This is consistent with GDPR guidance from several EU data protection
   authorities on server-side anonymization.
@@ -557,21 +516,25 @@ No nginx reload is required; only static files change.
 
 | Measure                          | Reason                                                              |
 |----------------------------------|---------------------------------------------------------------------|
-| ufw - ports 22, 80, 443 only     | Reduces attack surface to the minimum required                      |
+| ufw - SSH only (A) or 22/80/443 (B) | Reduces attack surface to the minimum required                   |
 | SSH key-only, no root login      | Eliminates credential brute-force against the most privileged account|
 | fail2ban                         | Bans IPs that repeatedly fail SSH authentication                    |
 | Unattended upgrades              | Applies OS security patches without manual intervention             |
-| TLS 1.2/1.3 only, modern ciphers | Eliminates known-vulnerable protocol versions and weak ciphers      |
+| Cloudflare-only allowlist (A)    | Origin is reachable only through the tunnel/edge                    |
+| TLS 1.2/1.3 only, modern ciphers (B) | Eliminates known-vulnerable protocol versions and weak ciphers  |
+| OCSP stapling (B)                | Hides client IP from the CA's OCSP server during certificate checks |
+| ssl_session_tickets off (B)      | Prevents forward-secrecy breaks from leaked ticket keys             |
+| DH params (4096-bit) (B)         | Ensures DHE cipher suites have strong key exchange parameters       |
+| CAA DNS record                   | Prevents unauthorized CAs from issuing certificates for your domain |
 | HSTS with preload                | Forces HTTPS even on the first visit; prevents SSL stripping        |
-| OCSP stapling                    | Hides client IP from the CA's OCSP server during certificate checks |
-| ssl_session_tickets off          | Prevents forward-secrecy breaks from leaked ticket keys             |
-| DH params (4096-bit)             | Ensures DHE cipher suites have strong key exchange parameters       |
 | X-Frame-Options: DENY            | Prevents clickjacking via iframe embedding                          |
 | X-Content-Type-Options: nosniff  | Prevents MIME confusion attacks                                     |
 | Referrer-Policy: no-referrer     | Prevents the subdomain URL from leaking to third-party servers      |
 | Permissions-Policy               | Disables browser hardware APIs the app does not use                 |
 | COOP + COEP headers              | Isolates the page from cross-origin data (Spectre mitigation)       |
 | CSP with wasm-unsafe-eval only   | Allows WASM instantiation without granting full eval to JS          |
+| Headers re-included per location | Cached and no-cache responses carry the same security headers       |
+| no-cache on index.html/sw.js/bootstrap.js | A deploy is picked up immediately; only hashed files are immutable |
 | Rate limiting                    | Limits abusive request rates per IP                                 |
 | server_tokens off                | Hides nginx version from attackers doing reconnaissance             |
 | Anonymized access logs           | Reduces personal data stored at rest on the server                  |
@@ -581,4 +544,3 @@ No nginx reload is required; only static files change.
 ## Service status
 
 The live deployment is monitored at **[status.nappi.work/status/pqfile](https://status.nappi.work/status/pqfile)**. Check this page to see current uptime, incident history, and response-time metrics for the hosted web GUI.
-| CAA DNS record                   | Prevents unauthorized CAs from issuing certificates for your domain |

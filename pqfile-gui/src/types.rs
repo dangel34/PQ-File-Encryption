@@ -148,39 +148,37 @@ pub(crate) struct KeyEntry {
     pub(crate) fingerprint: String,
 }
 
-/// Shared state for a running batch-encrypt job. Polled from the UI thread each frame.
+/// Shared state for a running batch encrypt or decrypt job. Polled from the
+/// UI thread each frame.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct EncryptJob {
+pub(crate) struct BatchJob {
     pub(crate) done: usize,
     pub(crate) total: usize,
-    /// Completed file results: (original index in encrypt_files, status).
+    /// Completed file results: (original index in the tab's file list, status).
     pub(crate) results: Vec<(usize, OpStatus)>,
     pub(crate) finished: bool,
-    /// Bytes processed in the currently-encrypting file (0 when idle).
+    /// Bytes processed in the current file (0 when idle).
     pub(crate) current_file_bytes_done: u64,
-    /// Total bytes of the currently-encrypting file (0 when idle).
+    /// Total bytes of the current file (0 when idle or unknown).
     pub(crate) current_file_bytes_total: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type EncryptJobHandle = Arc<Mutex<EncryptJob>>;
-
-/// Shared state for a running batch-decrypt job.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct DecryptBatchJob {
-    pub(crate) done: usize,
-    pub(crate) total: usize,
-    /// Completed file results: (original index in decrypt_files, status).
-    pub(crate) results: Vec<(usize, OpStatus)>,
-    pub(crate) finished: bool,
-    /// Bytes written for the currently-decrypting file (0 when idle).
-    pub(crate) current_file_bytes_done: u64,
-    /// Total bytes expected for the currently-decrypting file (0 when unknown/idle).
-    pub(crate) current_file_bytes_total: u64,
+impl BatchJob {
+    pub(crate) fn new(total: usize) -> Self {
+        Self {
+            done: 0,
+            total,
+            results: Vec::new(),
+            finished: false,
+            current_file_bytes_done: 0,
+            current_file_bytes_total: 0,
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type DecryptBatchJobHandle = Arc<Mutex<DecryptBatchJob>>;
+pub(crate) type BatchJobHandle = Arc<Mutex<BatchJob>>;
 
 pub(crate) struct MultiFileEntry {
     pub(crate) name: String,
@@ -355,24 +353,12 @@ pub(crate) fn parse_expiry_date(date_str: &str) -> jiff::civil::Date {
     date_str.parse().unwrap_or_else(|_| today_date())
 }
 
-/// Display name for a KEM variant id (as stored in `.pqf` headers and keys).
-pub(crate) fn kem_display_name(variant: u16) -> &'static str {
-    match variant {
-        512 => "ML-KEM-512",
-        768 => "ML-KEM-768",
-        1024 => "ML-KEM-1024",
-        0x0301 => "Hybrid X25519+ML-KEM-768",
-        0x0302 => "X-Wing (ML-KEM-768 + X25519)",
-        _ => "unknown",
-    }
-}
-
 /// Display name for the key in a public key PEM string, from the library's
 /// own parser rather than substring matching (which used to report ML-KEM-512
 /// keys as "Unknown").
 pub(crate) fn pem_variant_name(pem_str: &str) -> String {
     if let Ok(k) = pqfile::keys::PqfPublicKey::from_pem(pem_str) {
-        return kem_display_name(k.kem_variant()).to_owned();
+        return pqfile::inspect::kem_variant_name(k.kem_variant()).to_owned();
     }
     if let Ok(k) = pqfile::keys::PqfVerifyingKey::from_pem(pem_str) {
         return k.algorithm().to_owned();
@@ -416,6 +402,20 @@ impl FileInput {
         self.data
             .as_deref()
             .and_then(|d| std::str::from_utf8(d).ok())
+    }
+
+    /// The loaded recipient public key, ready to encrypt to. `Err(missing)`
+    /// when nothing is loaded, and an error when the key was loaded from disk
+    /// and a `.revoked` sidecar beside it revokes it, the same check the CLI
+    /// makes on every `-r <file>` (`pqfile::revoke::check_not_revoked`).
+    /// Keys picked in the browser have no path, so no sidecar to check.
+    pub(crate) fn recipient_pem(&self, missing: &str) -> Result<String, String> {
+        let pem = self.as_str().ok_or_else(|| missing.to_owned())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = &self.path {
+            pqfile::revoke::check_not_revoked(path, pem).map_err(|e| e.to_string())?;
+        }
+        Ok(pem.to_owned())
     }
     pub(crate) fn clear(&mut self) {
         self.name.clear();
@@ -465,25 +465,18 @@ pub(crate) enum DecryptMode {
 }
 
 /// Which second factor (if any) accompanies v10 passphrase mode, mirroring the
-/// CLI's `--keyfile` / `--fido2` mutual exclusivity. The `Fido2`/`WebAuthnPrf`
-/// variants exist on every target for code-sharing simplicity; only native
-/// builds with the `fido2` feature (`Fido2`) or wasm32 builds (`WebAuthnPrf`)
-/// ever expose UI to select them.
+/// CLI's `--keyfile` / `--fido2` mutual exclusivity. `Fido2` only exists in
+/// native builds with the `fido2` feature, and `WebAuthnPrf` only in wasm32
+/// builds with the off-by-default `webauthn-prf` feature.
 #[derive(PartialEq, Default, Clone, Copy)]
 pub(crate) enum SecondFactorMode {
     #[default]
     None,
     Keyfile,
-    // Only ever constructed by UI code gated the same way; on a build without
-    // the feature this variant is legitimately unreachable, not a mistake.
-    #[cfg_attr(
-        not(all(not(target_arch = "wasm32"), feature = "fido2")),
-        allow(dead_code)
-    )]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "fido2"))]
     Fido2,
-    // Browser-native equivalent of `Fido2` (WebAuthn `prf` extension); only
-    // ever constructed by UI code gated to wasm32, mirroring `Fido2`'s shape.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    /// Browser-native equivalent of `Fido2` (WebAuthn `prf` extension).
+    #[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
     WebAuthnPrf,
 }
 
@@ -495,11 +488,11 @@ pub(crate) enum SecondFactorMode {
 pub(crate) type Fido2Pending<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// Shared state for a background WebAuthn registration or PRF-derivation call
-/// (wasm32 only). Both are async browser prompts driven via
+/// (wasm32, `webauthn-prf` feature only). Both are async browser prompts driven via
 /// `wasm_bindgen_futures::spawn_local`, polled from the UI thread once per
 /// frame - the wasm32 analogue of `Fido2Pending`, which instead blocks a
 /// native background thread.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "webauthn-prf"))]
 pub(crate) type WebAuthnPending<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// Which sub-section is active in the Sign tab.
@@ -594,6 +587,10 @@ pub(crate) struct Settings {
     /// The tab the user was on when the app last closed, restored on the next
     /// launch so frequent users don't re-land on Keygen every time.
     pub(crate) last_tab: Tab,
+    /// Refuse classical-only operations (sealed sender, SSH key import), like
+    /// the CLI's `--pq-only`. `PQFILE_PQC_REQUIRED` overrides it on desktop;
+    /// see `pq_policy.rs`.
+    pub(crate) pq_only: bool,
     /// When true, checks GitHub for a newer release once per launch. Off by
     /// default: this is the only setting that makes an outbound network
     /// request without the user clicking something first. The "Check for
@@ -633,6 +630,7 @@ impl Default for Settings {
             #[cfg(not(target_arch = "wasm32"))]
             output_dir: String::new(),
             last_tab: Tab::Keygen,
+            pq_only: false,
             #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
             auto_check_updates: false,
             #[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]
@@ -697,6 +695,7 @@ impl Settings {
             .get_string("last_tab")
             .and_then(|s| tab_from_key(&s))
             .unwrap_or(Tab::Keygen);
+        let pq_only = get_or(storage, "pq_only", false);
         #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
         let auto_check_updates = get_or(storage, "auto_check_updates", false);
         #[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]
@@ -720,6 +719,7 @@ impl Settings {
             #[cfg(not(target_arch = "wasm32"))]
             output_dir,
             last_tab,
+            pq_only,
             #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
             auto_check_updates,
             #[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]
@@ -764,6 +764,7 @@ impl Settings {
         #[cfg(not(target_arch = "wasm32"))]
         storage.set_string("output_dir", self.output_dir.clone());
         storage.set_string("last_tab", tab_key(self.last_tab).to_owned());
+        storage.set_string("pq_only", self.pq_only.to_string());
         #[cfg(all(not(target_arch = "wasm32"), feature = "update-check"))]
         storage.set_string("auto_check_updates", self.auto_check_updates.to_string());
         #[cfg(all(not(target_arch = "wasm32"), feature = "audit"))]

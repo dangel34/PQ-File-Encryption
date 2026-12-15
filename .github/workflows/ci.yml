@@ -67,13 +67,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: vet
+          cache-key: vet
 
       - name: Install cargo-vet
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -107,13 +103,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: semver
+          cache-key: semver
 
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -150,7 +142,7 @@ jobs:
       - name: Audit workflows
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: zizmor --gh-token "$GH_TOKEN" .github/workflows/
+        run: zizmor --gh-token "$GH_TOKEN" .github/
 
   # ── Benchmark regression detection (main only) ────────────────────────────
   # Split in two so no write token ever sits next to dependency build scripts:
@@ -170,13 +162,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: bench
+          cache-key: bench
           cache-target: "true"
 
       - name: Run benchmarks
@@ -272,16 +260,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
           components: rustfmt, clippy
-
-      - uses: $/.github/actions/install-linux-deps
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: test
+          linux-gui-deps: "true"
+          cache-key: test
           cache-target: "true"
 
       - name: Check formatting
@@ -307,23 +290,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
           targets: wasm32-unknown-unknown
+          cache-key: wasm-test
+          cache-target: "true"
 
       - name: Install wasm-pack
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: wasm-pack
 
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: wasm-test
-          cache-target: "true"
-
       - name: Run WASM smoke tests (Node.js)
         run: wasm-pack test --node pqfile --test wasm_smoke
+
+      # The web GUI's only compile check outside release.yml's trunk build:
+      # clippy on wasm32, default features and with the experimental
+      # (off-by-default) WebAuthn PRF second factor.
+      - name: Clippy pqfile-gui (wasm32)
+        run: |
+          cargo clippy -p pqfile-gui --target wasm32-unknown-unknown -- --deny warnings
+          cargo clippy -p pqfile-gui --target wasm32-unknown-unknown --features webauthn-prf -- --deny warnings
 
   # ── Language bindings ──────────────────────────────────────────────────────
   # pqfile-python, pqfile-node, and pqfile-mobile are each their own Cargo
@@ -349,17 +336,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
+          cache-key: bindings-python
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: bindings-python
 
       # maturin's `develop` command installs into whichever Python is first
       # on PATH, so a venv + $GITHUB_PATH (rather than sourcing an activate
@@ -396,17 +379,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
+          cache-key: bindings-node
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: bindings-node
 
       # npm ci (not install): fails rather than silently updating the
       # lockfile if package.json/package-lock.json ever drift out of sync.
@@ -434,13 +413,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: bindings-mobile
+          cache-key: bindings-mobile
 
       # The Rust-level tests are the real verification here (they call the
       # exact functions uniffi exports, directly). There is no Kotlin/Swift
@@ -456,9 +431,9 @@ jobs:
       - name: Generate Kotlin and Swift bindings (sanity check only)
         run: |
           cargo build --release --locked
-          cargo run --release --locked --bin uniffi-bindgen -- generate \
+          cargo run --release --locked --features bindgen --bin uniffi-bindgen -- generate \
             --library target/release/libpqfile_mobile.so \
             --language kotlin --out-dir bindings/kotlin
-          cargo run --release --locked --bin uniffi-bindgen -- generate \
+          cargo run --release --locked --features bindgen --bin uniffi-bindgen -- generate \
             --library target/release/libpqfile_mobile.so \
             --language swift --out-dir bindings/swift

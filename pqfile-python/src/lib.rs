@@ -5,15 +5,10 @@
 //! The pure-Python package in `python/pqfile/` re-exports this native module
 //! (built as `_pqfile`) with a friendlier surface (pathlib support, docstrings).
 
-use std::fs::File;
-use std::io::{BufReader, Cursor};
-
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use zeroize::Zeroizing;
-
-use pqfile::atomic_output::AtomicFileWriter;
 
 // Secret hygiene at the Python boundary: passphrases are moved into
 // `Zeroizing` as soon as PyO3 hands them over, and generated private keys and
@@ -34,8 +29,7 @@ fn key_pair_to_py(py: Python<'_>, pair: (String, String)) -> (String, Bound<'_, 
 /// (documented in `docs/ERROR_CODES.md`) is appended so scripts can match on
 /// it without parsing the message text.
 fn map_err(e: pqfile::PqfileError) -> PyErr {
-    let code = e.code();
-    PqfileError::new_err(format!("{e} (code {code})"))
+    PqfileError::new_err(pqfile::simple::error_message(&e))
 }
 
 pyo3::create_exception!(
@@ -153,18 +147,8 @@ fn age_recipient_to_pem(recipient: &str) -> PyResult<String> {
 /// identified by `pubkey_pem`.
 #[pyfunction]
 fn encrypt_bytes(py: Python<'_>, pubkey_pem: &str, plaintext: &[u8]) -> PyResult<Vec<u8>> {
-    py.detach(|| {
-        let mut output = Vec::new();
-        pqfile::encrypt::encrypt_stream(
-            pubkey_pem,
-            plaintext.len() as u64,
-            pqfile::CHUNK_SIZE,
-            &mut Cursor::new(plaintext),
-            &mut output,
-        )?;
-        Ok(output)
-    })
-    .map_err(map_err)
+    py.detach(|| pqfile::simple::encrypt_bytes(pubkey_pem, plaintext))
+        .map_err(map_err)
 }
 
 /// Decrypts a `.pqf`-format byte string produced by [`encrypt_bytes`] (or the
@@ -178,20 +162,15 @@ fn decrypt_bytes<'py>(
     passphrase: Option<String>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let passphrase = passphrase.map(Zeroizing::new);
+    // A wiped-on-drop buffer that never reallocates for uncompressed files
+    // (see pqfile::simple::decrypt_bytes).
     let output = py
         .detach(|| {
-            // Pre-sized so the buffer never reallocates (freeing an unzeroized
-            // copy) for uncompressed files, whose plaintext is never longer
-            // than the ciphertext. Wiped on drop, including after a failure
-            // part-way through.
-            let mut output = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
-            pqfile::decrypt::decrypt_stream(
+            pqfile::simple::decrypt_bytes(
                 privkey_pem,
-                &mut Cursor::new(ciphertext),
-                &mut *output,
+                ciphertext,
                 passphrase.as_deref().map(|p| p.as_str()),
-            )?;
-            Ok(output)
+            )
         })
         .map_err(map_err)?;
     Ok(PyBytes::new(py, &output))
@@ -207,19 +186,7 @@ fn encrypt_file(
     output_path: &str,
 ) -> PyResult<()> {
     py.detach(|| {
-        let input = File::open(input_path)?;
-        let original_size = input.metadata()?.len();
-        let mut reader = BufReader::new(input);
-        let mut writer = AtomicFileWriter::new(output_path.as_ref())?;
-        pqfile::encrypt::encrypt_stream(
-            pubkey_pem,
-            original_size,
-            pqfile::CHUNK_SIZE,
-            &mut reader,
-            &mut writer,
-        )?;
-        writer.commit()?;
-        Ok(())
+        pqfile::simple::encrypt_file(pubkey_pem, input_path.as_ref(), output_path.as_ref())
     })
     .map_err(map_err)
 }
@@ -237,16 +204,12 @@ fn decrypt_file(
 ) -> PyResult<()> {
     let passphrase = passphrase.map(Zeroizing::new);
     py.detach(|| {
-        let mut reader = BufReader::new(File::open(input_path)?);
-        let mut writer = AtomicFileWriter::new(output_path.as_ref())?;
-        pqfile::decrypt::decrypt_stream(
+        pqfile::simple::decrypt_file(
             privkey_pem,
-            &mut reader,
-            &mut writer,
+            input_path.as_ref(),
+            output_path.as_ref(),
             passphrase.as_deref().map(|p| p.as_str()),
-        )?;
-        writer.commit()?;
-        Ok(())
+        )
     })
     .map_err(map_err)
 }

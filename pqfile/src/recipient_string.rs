@@ -37,8 +37,8 @@ impl Checksum for PqfChecksum {
 
 /// Encodes a PEM public key as a compact `pqf1…` Bech32m string.
 ///
-/// The payload is `variant_u16_le(2) || raw_key_bytes`. Supports all four KEM
-/// variants (ML-KEM-512/768/1024, Hybrid X25519+ML-KEM-768).
+/// The payload is `variant_u16_le(2) || raw_key_bytes`. Supports all five KEM
+/// variants (ML-KEM-512/768/1024, Hybrid X25519+ML-KEM-768, X-Wing).
 pub fn encode_pubkey(pubkey_pem: &str) -> Result<String, PqfileError> {
     let p = pem::parse(pubkey_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
     let variant = variant_for_tag(p.tag()).ok_or_else(|| {

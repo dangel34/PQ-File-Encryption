@@ -4,6 +4,68 @@ All notable changes to pqfile are documented in this file. Versions follow seman
 
 ---
 
+## [Unreleased]
+
+### Security fixes
+
+- **Archive extraction on Windows: an entry name could resolve outside the output folder** (Low, `archive.rs`). A drive prefix is only recognised at the start of a path, so an entry such as `ok/C:name` split into the plain components `ok` and `C:name`. On Windows, `PathBuf::push` of a component with a drive prefix replaces the whole path rather than appending, so `safe_dest` resolved the entry to `C:name`, relative to the current directory on drive C. The second check in `open_entry_dest` (the destination must stay under the output folder) refused it before anything was written, so no file escaped; `safe_dest` now refuses such a component itself. Anyone holding the recipient's public key can build an archive. Found by the new `fuzz_archive_manifest` target.
+- **A crafted archive entry name could crash extraction** (Low, `archive.rs`). The Windows reserved-name check split 4-byte names at byte 3, which panics when that falls inside a multi-byte character (for example `abé`). Names are now compared as bytes. Which names count as reserved is unchanged. Found by `fuzz_archive_manifest`.
+- **The mobile binding now wipes secrets it returns** (Info, `pqfile-mobile`). Private keys, age identities and plaintext returned to Kotlin or Swift leave Rust through uniffi buffers that uniffi frees with a plain `drop` (a returned `String` is moved into one; a `Vec<u8>` or `KeyPair` is serialized into a new one and the original dropped), so their contents stayed in freed memory. The library now installs a global allocator that wipes every heap block before freeing it (`wipe_alloc.rs`, on by default through the `wipe-on-free` feature), which also covers every other heap copy it makes. The round-trip tests run with it active. Copies made on the Kotlin/Swift side are outside its reach; the README says which of those an app can overwrite. Closes the last open part of ROADMAP v4.x item 5.
+
+- **AEAD keys were not wiped when a cipher was dropped** (Low, `pqfile`). `chacha20poly1305` and `aes-gcm` only zeroize their key on drop with their opt-in `zeroize` feature, which was off (unlike `ml-kem` and `argon2`, which had it on), so every stream, chunk and key-wrap cipher left its 32-byte key in freed memory. Both features are now enabled. No format or API change; the lockfiles only gain `zeroize` edges.
+- **Archive extraction on Windows: more reserved names and NTFS streams** (Low, `archive.rs`). The device-name check now resolves names the way Win32 does: anything from the first `.` or `:` and trailing spaces are ignored, so `NUL `, `NUL .txt`, `CON:` and `AUX:x` are refused, as are `CONIN$`, `CONOUT$` and the superscript `COM¹-³`/`LPT¹-³`. On Windows, components containing `:` (an alternate data stream such as `report.txt:hidden`) or ending in `.` or a space (which Win32 silently strips, so `a.txt.` would land on `a.txt` past the duplicate-entry check) are refused too. Nothing could escape the output folder before; this stops writes to devices and hidden streams.
+- **GUI: revoked recipient keys were accepted** (Low, `pqfile-gui`). The CLI checks the `.revoked` sidecar on every `-r <file>`, but the GUI never did, so a key revoked on the Tools tab could still be chosen on the Encrypt, Archive, Signcrypt, Seal, Rekey, Add-recipient and Clipboard tabs. All seven now go through one `FileInput::recipient_pem` helper that makes the same check.
+- **GUI: keyfile bytes and folder walks** (Low, `pqfile-gui`). The second-factor keyfile was copied into plain `Vec`s for the encrypt and decrypt jobs; those copies are now `Zeroizing`. The folder pickers followed symlinks, so a directory link loop recursed without bound; the two near-identical walkers are now one that skips symlinks, as the CLI's `collect_files` does.
+- **`AsyncPqfWriter` buffered without a limit** (Low, `async_io.rs`). It now refuses plaintext past `MAX_ORIGINAL_SIZE`, as `encrypt_stream_async` already did, and grows its buffer without leaving unwiped copies behind on reallocation. Parallel decryption now builds one cipher from the locked shared secret instead of copying the secret into an unlocked buffer and building a cipher per chunk.
+
+### Fixed
+
+- **GUI Signcrypt and Seal named their output `report.pqf` instead of `report.pdf.pqf`** when saving next to the input, losing the original extension on decrypt and making `a.pdf` and `a.docx` collide. They now append `.pqf` like the CLI and the Encrypt tab (the browser download name already did).
+- **Node binding: `keygen(66304)` silently made an ML-KEM-768 key.** The level was cast with `as u16`; an out-of-range value is now rejected as an invalid level.
+- **`pqfile-mobile` no longer compiles the bindings generator into the library.** `uniffi/cli` (uniffi_bindgen, askama, basic-toml) is behind a new `bindgen` feature, required by the `uniffi-bindgen` binary: `cargo run --features bindgen --bin uniffi-bindgen`. CI and the README are updated.
+- Docs: QUICKSTART's minimum Rust (1.74) is now 1.89 for the library and CLI, 1.95 for the GUI. Removed the empty `scripts/Cargo.toml`.
+
+### Added
+
+- **"Post-quantum only" in the GUI** (ROADMAP v4.x item 12). The CLI's `--pq-only` policy now has a GUI counterpart: a persisted toggle in Settings > Behavior. It refuses identity keygen, seal and unseal on the Sealed Sender tab (static-static X25519), with a notice on the tab, and refuses importing an SSH key on the Keygen tab (Ed25519); importing an age identity stays allowed. On desktop the `PQFILE_PQC_REQUIRED` environment variable overrides the toggle for the session, as it overrides `config.toml` in the CLI, and the Settings row then shows it as set by the environment. An unrecognised value turns the policy on. Interactive CLI mode needed no change: none of its flows reach a refused operation.
+- **Fuzz targets for the last two unfuzzed parsers** (ROADMAP v4.x item 10). `fuzz_archive_manifest` parses PQFA manifests and checks that anything accepted re-serializes to exactly the bytes consumed and that every accepted entry path stays inside the extraction folder. `fuzz_audit_record` parses decrypted audit-log entries, using a new `split_signed_blob` helper that `verify_log` now shares, and checks that the record, length and signature tile the input and round-trip. Both parsers only see authenticated plaintext, so they use `#[cfg(fuzzing)]` entry points that skip ML-KEM and AEAD, as `fuzz_exhume` does. Both are in `fuzz.yml` and `oss-fuzz/build.sh`; the fuzz crate now enables the `audit` feature.
+
+- **One passphrase encrypt/decrypt function each, taking a `SecondFactor`.** `encrypt::encrypt_stream_passphrase_with_factor` and `decrypt::decrypt_stream_passphrase_with_factor` take `pqfile::SecondFactor::{None, Keyfile, Fido2, WebauthnPrf}` plus the KDF parameters (or ceiling); `pqfile::KDF_DEFAULT_M_KIB` / `KDF_DEFAULT_T_COST` / `KDF_DEFAULT_P_COST` give the defaults. The CLI and GUI use them.
+- **`pqfile::inspect::describe`** (and `describe_with_raw_version`, `HeaderField`, `FieldSeverity`, `FieldGroup`, `kem_variant_name`): one description of a `.pqf` header that the CLI's `inspect`/`doctor` and the GUI's Doctor tab now all render.
+- **`pqfile::simple`**: `encrypt_bytes`, `decrypt_bytes`, `encrypt_file`, `decrypt_file` (atomic output) and `error_message`, shared by the Python, Node and mobile bindings instead of three copies.
+- **`pqfile::atomic_output::write_atomic`** (one-shot write) and **`AtomicFileWriter::tmp_path`**.
+- **`pqfile rekey --recursive <DIR>`** rekeys every `.pqf` file under a directory (what `rotate` did).
+- **Python wheels are abi3.** One wheel per platform now covers CPython 3.9 and later (only a 3.12 wheel was built before).
+
+### Deprecated
+
+- The 16 passphrase variants `encrypt_stream_passphrase[_keyfile|_fido2|_webauthn_prf][_with_params]` and `decrypt_stream_passphrase[_keyfile|_fido2|_webauthn_prf][_with_limits]`. They are thin wrappers over the `_with_factor` functions and will be removed in 5.0.
+- `pqfile rotate`: now a hidden alias for `pqfile rekey --recursive` that prints a deprecation warning. Removed in 5.0.
+
+### Changed
+
+- **CLI flags are defined once and shared** (clap `flatten`), which fixed drift between commands:
+  - `decrypt --stealth --passphrase` is now a usage error (exit 2), as it already was for `check`. Before, the passphrase was silently ignored.
+  - `--revocations` now requires `--ca-key` on encrypt, verify, signcrypt, signdecrypt and seal. Before, a revocation list without a CA key was silently skipped.
+  - `keygen`/`sign-keygen`: `--hardware` with `--passphrase`, and `--expiry` with `--hardware`, are now usage errors (exit 2) instead of runtime errors (exit 1); `--label` without `--hardware` is now an error instead of being ignored.
+  - `rekey <directory>` without `--recursive` now says to pass `--recursive` instead of failing with an OS error. The recursive summary line starts `rekey:` instead of `rotate:`.
+  - Help text that had drifted between commands is unified.
+- **`pqfile inspect` (and the GUI Health Check tab) render the shared `describe` output.** Human output now has summary lines, a "Checks" block and a "Raw header" block. Some labels changed ("Original size", "KEM: ML-KEM-768" plus raw "KEM variant: 768", a new "Format:" line, "Version (hex)" in the raw block). v10 files report every second factor the header requires (keyfile, FIDO2 token, WebAuthn PRF), not only the keyfile bit, and new checks cover recipient anonymity (a warning on v4), distrust for every recipient KEM (not just single-recipient files) and a KDF cost above the default ceiling. Warnings start with `WARNING:`. JSON keeps every existing key and adds `format`, `second_factor` (v10) and a `fields` array of `{key, label, value, note?, severity, group}`. v6 files with no compression show "none" instead of "unknown".
+- **`pqfile doctor <file.pqf>` prints the same report as `pqfile inspect`** (human and `--json`), instead of a smaller copy of it. The old doctor-only JSON keys (`type: "pqf_ciphertext"`, `kem_info`, `header_valid`, `file`) are replaced by inspect's. Key-file checks and `--calibrate` are unchanged.
+- **GUI: every passphrase and PIN field is wiped after use**, whether the operation succeeds or fails (about a dozen were never wiped, others only on success). Retrying, or listing an archive and then extracting it, now means typing the passphrase again. The audit-log key passphrase is a session setting and is kept.
+- **GUI: the experimental WebAuthn PRF (passkey) second factor is behind an off-by-default `webauthn-prf` build feature**, so the default web build no longer ships its ~500 lines or shows a disabled "Passkey" option.
+- **CLI and GUI use the library's atomic writer** (random temp names, exclusive create, fsync) instead of their own copies with weaker pid/timestamp temp names.
+- **Internal consolidation, no format change:** per-chunk AEAD nonce and associated-data construction now lives in one `seal_chunk`/`open_chunk` pair instead of 11 copies; private-key loading is one routine instead of three (decrypt, keys, shamir), with characterization tests pinning every former caller's behavior; the GUI's monolithic app state is split per tab, with one second-factor widget shared by Encrypt and Decrypt.
+
+### Build and CI
+
+- **Toolchain pinned** in a root `rust-toolchain.toml` (1.100.1). Release binaries and the crates.io publish now build on the same exact version; the fuzz job keeps nightly through an explicit override.
+- **One `setup-rust` composite action** replaces about 18 repeated toolchain/cache/apt setup blocks (and the `cargo-cache` and `install-linux-deps` actions). The zizmor job now audits all of `.github/`.
+- CI now runs clippy on the GUI's wasm32 build (with and without `webauthn-prf`), and the feature-checks workflow covers `webauthn-prf`.
+- Docs: `NGINX_DEPLOYMENT.md` now installs the real `nginx/` config instead of an embedded copy that had drifted (weaker headers on `index.html`, long-term caching on `sw.js`). `DISTRIBUTION.md` no longer repeats `packaging/README.md`, which is the one place for per-channel setup.
+
+---
+
 ## [4.5.0] - 2026-12-14
 
 ### Added

@@ -42,13 +42,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable # zizmor: ignore[ref-version-mismatch]
+      - uses: $/.github/actions/setup-rust
         with:
-          toolchain: stable
-
-      - uses: $/.github/actions/cargo-cache
-        with:
-          key-suffix: mutants
+          cache-key: mutants
 
       # No GUI system deps needed: mutation scope is pqfile (core library only),
       # which has no GTK/XCB dependencies.

@@ -70,6 +70,13 @@ audit = ["pqfile/audit", "dep:blake3"]
 # automatic checks - mirrors pqfile-cli's `update-check` feature. Forced on
 # for pqfile-desktop specifically (see its Cargo.toml), same as fido2.
 update-check = ["dep:ureq", "dep:serde_json"]
+# WebAuthn PRF passkey second factor for v10 passphrase files (web build
+# only; the browser-native analogue of `fido2`). Off by default and absent
+# from every shipped build: real-world browser/OS support for the PRF
+# extension is still too inconsistent to be usable. Turning it on adds an
+# experimental "Passkey" option to the Encrypt/Decrypt second-factor card.
+# Needs no extra dependencies (inline JS via wasm-bindgen, already present).
+webauthn-prf = []
 
 [dev-dependencies]
 tempfile = { workspace = true }

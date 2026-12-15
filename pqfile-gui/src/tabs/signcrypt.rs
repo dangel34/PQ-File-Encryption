@@ -10,6 +10,26 @@ use eframe::egui::{self, RichText};
 use pqfile::signcrypt;
 use std::io::Cursor;
 
+/// Sign & Encrypt tab state. The `dec_*` fields belong to the Signdecrypt side.
+#[derive(Default)]
+pub(crate) struct SigncryptState {
+    pub(crate) sub_tab: SigncryptSubTab,
+    pub(crate) sk: crate::types::FileInput,
+    pub(crate) sk_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) sk_passphrase_visible: bool,
+    pub(crate) pubkey: crate::types::FileInput,
+    pub(crate) input: crate::types::FileInput,
+    pub(crate) status: crate::types::OpStatus,
+    pub(crate) dec_privkey: crate::types::FileInput,
+    pub(crate) dec_passphrase: zeroize::Zeroizing<String>,
+    pub(crate) dec_passphrase_visible: bool,
+    pub(crate) dec_vk: crate::types::FileInput,
+    pub(crate) dec_input: crate::types::FileInput,
+    pub(crate) dec_status: crate::types::OpStatus,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) dec_output_path: Option<String>,
+}
+
 impl PqfileApp {
     pub(crate) fn show_signcrypt(&mut self, ui: &mut egui::Ui, dark: bool) {
         if tab_heading_help(ui, "Sign & Encrypt  (Signcrypt)", dark) {
@@ -29,7 +49,7 @@ impl PqfileApp {
 
         seg_tabs(
             ui,
-            &mut self.signcrypt_sub_tab,
+            &mut self.signcrypt.sub_tab,
             &[
                 ("Sign + Encrypt", SigncryptSubTab::Encrypt),
                 ("Decrypt + Verify", SigncryptSubTab::Decrypt),
@@ -37,7 +57,7 @@ impl PqfileApp {
             dark,
         );
 
-        match self.signcrypt_sub_tab {
+        match self.signcrypt.sub_tab {
             SigncryptSubTab::Encrypt => self.show_signcrypt_section(ui, dark),
             SigncryptSubTab::Decrypt => self.show_signdecrypt_section(ui, dark),
         }
@@ -52,18 +72,18 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Signing private key (sign_privkey.pem)",
-                &mut self.signcrypt_sk,
+                &mut self.signcrypt.sk,
                 "PEM",
                 &["pem"],
                 dark,
             );
-            sig_algorithm_hint(ui, self.signcrypt_sk.as_str(), dark);
+            sig_algorithm_hint(ui, self.signcrypt.sk.as_str(), dark);
             ui.add_space(4.0);
             pp_submitted = passphrase_row(
                 ui,
                 "Signing key passphrase:",
-                &mut self.signcrypt_sk_passphrase,
-                &mut self.signcrypt_sk_passphrase_visible,
+                &mut self.signcrypt.sk_passphrase,
+                &mut self.signcrypt.sk_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -71,7 +91,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Recipient public key (pubkey.pem)",
-                &mut self.signcrypt_pubkey,
+                &mut self.signcrypt.pubkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -80,7 +100,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "File to sign and encrypt",
-                &mut self.signcrypt_input,
+                &mut self.signcrypt.input,
                 "Any file",
                 &[],
                 dark,
@@ -88,9 +108,9 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.signcrypt_sk.loaded()
-            && self.signcrypt_pubkey.loaded()
-            && self.signcrypt_input.loaded();
+        let ready = self.signcrypt.sk.loaded()
+            && self.signcrypt.pubkey.loaded()
+            && self.signcrypt.input.loaded();
         crate::widgets::action_button(
             ui,
             "🔏  Sign and Encrypt",
@@ -101,41 +121,38 @@ impl PqfileApp {
             || self.do_signcrypt(),
         );
 
-        show_status(ui, &self.signcrypt_status, dark);
+        show_status(ui, &self.signcrypt.status, dark);
     }
 
     fn do_signcrypt(&mut self) {
-        let sk_pem = match self.signcrypt_sk.as_str().map(str::to_owned) {
+        let sk_pem = match self.signcrypt.sk.as_str().map(str::to_owned) {
             Some(s) => s,
             None => {
-                self.signcrypt_status =
+                self.signcrypt.status =
                     OpStatus::Err("Load a signing private key first.".to_owned());
                 return;
             }
         };
-        let pub_pem = match self.signcrypt_pubkey.as_str().map(str::to_owned) {
-            Some(s) => s,
-            None => {
-                self.signcrypt_status =
-                    OpStatus::Err("Load a recipient public key first.".to_owned());
+        let pub_pem = match self
+            .signcrypt
+            .pubkey
+            .recipient_pem("Load a recipient public key first.")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.signcrypt.status = OpStatus::Err(e);
                 return;
             }
         };
-        let data = match self.signcrypt_input.data.clone() {
+        let data = match self.signcrypt.input.data.clone() {
             Some(d) => d,
             None => {
-                self.signcrypt_status =
+                self.signcrypt.status =
                     OpStatus::Err("Choose a file to sign and encrypt.".to_owned());
                 return;
             }
         };
-        let passphrase = if self.signcrypt_sk_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.signcrypt_sk_passphrase).clone(),
-            ))
-        };
+        let passphrase = crate::widgets::take_passphrase(&mut self.signcrypt.sk_passphrase);
 
         let mut output = Vec::new();
         match signcrypt::signcrypt_bytes(
@@ -147,21 +164,19 @@ impl PqfileApp {
             passphrase.as_deref().map(String::as_str),
         ) {
             Ok(()) => {
-                let out_name = format!("{}.pqf", self.signcrypt_input.name);
+                let out_name = format!("{}.pqf", self.signcrypt.input.name);
                 #[cfg(not(target_arch = "wasm32"))]
                 let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.signcrypt_input.path.as_deref(),
+                    self.signcrypt.input.path.as_deref(),
                     &out_name,
                     &self.settings.output_dir,
-                    |p| {
-                        let mut q = p.to_path_buf();
-                        q.set_extension("pqf");
-                        q
-                    },
+                    // Append, like the CLI and the Encrypt tab (see
+                    // sealed_sender.rs): report.pdf -> report.pdf.pqf.
+                    |p| p.with_file_name(&out_name),
                 ));
                 #[cfg(target_arch = "wasm32")]
                 let native_path: Option<std::path::PathBuf> = None;
-                self.signcrypt_status = save_result(
+                self.signcrypt.status = save_result(
                     &out_name,
                     &output,
                     native_path,
@@ -169,7 +184,7 @@ impl PqfileApp {
                 );
             }
             Err(e) => {
-                self.signcrypt_status = OpStatus::Err(e.to_string());
+                self.signcrypt.status = OpStatus::Err(e.to_string());
             }
         }
     }
@@ -196,7 +211,7 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Decryption private key (privkey.pem)",
-                &mut self.signdecrypt_privkey,
+                &mut self.signcrypt.dec_privkey,
                 "PEM",
                 &["pem"],
                 dark,
@@ -205,8 +220,8 @@ impl PqfileApp {
             pp_submitted = passphrase_row(
                 ui,
                 "Decryption key passphrase:",
-                &mut self.signdecrypt_privkey_passphrase,
-                &mut self.signdecrypt_privkey_passphrase_visible,
+                &mut self.signcrypt.dec_passphrase,
+                &mut self.signcrypt.dec_passphrase_visible,
                 "Leave empty for an unencrypted key",
                 dark,
             );
@@ -214,17 +229,17 @@ impl PqfileApp {
             file_row(
                 ui,
                 "Sender's verifying key (sign_pubkey.pem)",
-                &mut self.signdecrypt_vk,
+                &mut self.signcrypt.dec_vk,
                 "PEM",
                 &["pem"],
                 dark,
             );
-            sig_algorithm_hint(ui, self.signdecrypt_vk.as_str(), dark);
+            sig_algorithm_hint(ui, self.signcrypt.dec_vk.as_str(), dark);
             ui.add_space(4.0);
             file_row(
                 ui,
                 "Signcrypted file (.pqf)",
-                &mut self.signdecrypt_input,
+                &mut self.signcrypt.dec_input,
                 "PQF",
                 &["pqf"],
                 dark,
@@ -232,9 +247,9 @@ impl PqfileApp {
         });
         ui.add_space(8.0);
 
-        let ready = self.signdecrypt_privkey.loaded()
-            && self.signdecrypt_vk.loaded()
-            && self.signdecrypt_input.loaded();
+        let ready = self.signcrypt.dec_privkey.loaded()
+            && self.signcrypt.dec_vk.loaded()
+            && self.signcrypt.dec_input.loaded();
         crate::widgets::action_button(
             ui,
             "🔓  Decrypt and Verify",
@@ -248,50 +263,45 @@ impl PqfileApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::widgets::reveal_button_if_ok(
             ui,
-            &self.signdecrypt_status,
-            &self.signdecrypt_output_path,
+            &self.signcrypt.dec_status,
+            &self.signcrypt.dec_output_path,
             dark,
         );
 
-        show_status(ui, &self.signdecrypt_status, dark);
+        show_status(ui, &self.signcrypt.dec_status, dark);
     }
 
     fn do_signdecrypt(&mut self) {
         let priv_pem = match self
-            .signdecrypt_privkey
+            .signcrypt
+            .dec_privkey
             .as_str()
             .map(|s| zeroize::Zeroizing::new(s.to_owned()))
         {
             Some(s) => s,
             None => {
-                self.signdecrypt_status =
+                self.signcrypt.dec_status =
                     OpStatus::Err("Load a decryption private key first.".to_owned());
                 return;
             }
         };
-        let vk_pem = match self.signdecrypt_vk.as_str().map(str::to_owned) {
+        let vk_pem = match self.signcrypt.dec_vk.as_str().map(str::to_owned) {
             Some(s) => s,
             None => {
-                self.signdecrypt_status =
+                self.signcrypt.dec_status =
                     OpStatus::Err("Load the sender's verifying key first.".to_owned());
                 return;
             }
         };
-        let data = match self.signdecrypt_input.data.clone() {
+        let data = match self.signcrypt.dec_input.data.clone() {
             Some(d) => d,
             None => {
-                self.signdecrypt_status =
+                self.signcrypt.dec_status =
                     OpStatus::Err("Choose a signcrypted .pqf file first.".to_owned());
                 return;
             }
         };
-        let passphrase = if self.signdecrypt_privkey_passphrase.is_empty() {
-            None
-        } else {
-            Some(zeroize::Zeroizing::new(
-                (*self.signdecrypt_privkey_passphrase).clone(),
-            ))
-        };
+        let passphrase = crate::widgets::take_passphrase(&mut self.signcrypt.dec_passphrase);
 
         let mut plaintext = Vec::new();
         let reader = Cursor::new(&data);
@@ -304,14 +314,15 @@ impl PqfileApp {
         ) {
             Ok(()) => {
                 let out_name = self
-                    .signdecrypt_input
+                    .signcrypt
+                    .dec_input
                     .name
                     .strip_suffix(".pqf")
-                    .unwrap_or(&self.signdecrypt_input.name)
+                    .unwrap_or(&self.signcrypt.dec_input.name)
                     .to_owned();
                 #[cfg(not(target_arch = "wasm32"))]
                 let native_path = Some(crate::widgets::resolve_sibling_output_path(
-                    self.signdecrypt_input.path.as_deref(),
+                    self.signcrypt.dec_input.path.as_deref(),
                     &out_name,
                     &self.settings.output_dir,
                     |p| p.with_extension(""),
@@ -320,11 +331,11 @@ impl PqfileApp {
                 let native_path: Option<std::path::PathBuf> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    self.signdecrypt_output_path = native_path
+                    self.signcrypt.dec_output_path = native_path
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned());
                 }
-                self.signdecrypt_status = save_result(
+                self.signcrypt.dec_status = save_result(
                     &out_name,
                     &plaintext,
                     native_path,
@@ -332,7 +343,7 @@ impl PqfileApp {
                 );
             }
             Err(e) => {
-                self.signdecrypt_status = OpStatus::Err(e.to_string());
+                self.signcrypt.dec_status = OpStatus::Err(e.to_string());
             }
         }
     }
