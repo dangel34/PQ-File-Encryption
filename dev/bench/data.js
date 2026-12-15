@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797280751372,
+  "lastUpdate": 1797356106423,
   "repoUrl": "https://github.com/dangel34/PQ-File-Encryption",
   "entries": {
     "Benchmark": [
@@ -6833,6 +6833,108 @@ window.BENCHMARK_DATA = {
             "name": "keygen",
             "value": 17889,
             "range": "± 360",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dma38091@protonmail.com",
+            "name": "dangel34",
+            "username": "dma38091"
+          },
+          "committer": {
+            "email": "dma38091@protonmail.com",
+            "name": "dangel34",
+            "username": "dma38091"
+          },
+          "distinct": true,
+          "id": "0e418a19992abc15075eb1330c51fa168eb14463",
+          "message": "fix(ci, release): refine Rust toolchain component handling, lockfiles, and release docs\n\n- Remove lazy component installation from `rust-toolchain.toml` to prevent race conditions during parallel CI builds; explicitly request `clippy` where needed.\n- Update `pqfile-node/package-lock.json` with resolved optional platform dependencies.\n- Update version-bumping script and release documentation to clarify the post-publish npm lockfile refresh step.",
+          "timestamp": "2026-12-15T12:31:03-05:00",
+          "tree_id": "9cb3ac9e94544cbfccc15f11268230a2885cf08f",
+          "url": "https://github.com/dangel34/PQ-File-Encryption/commit/0e418a19992abc15075eb1330c51fa168eb14463"
+        },
+        "date": 1797356105013,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "encrypt_bytes/1024",
+            "value": 29405,
+            "range": "± 642",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_bytes/1048576",
+            "value": 802805,
+            "range": "± 9948",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_bytes/104857600",
+            "value": 176886456,
+            "range": "± 3470518",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/1024",
+            "value": 40081,
+            "range": "± 623",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/1048576",
+            "value": 786286,
+            "range": "± 2176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_bytes/104857600",
+            "value": 122568083,
+            "range": "± 1176101",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/1024",
+            "value": 33458,
+            "range": "± 981",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/1048576",
+            "value": 838698,
+            "range": "± 4294",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "encrypt_stream/104857600",
+            "value": 127671065,
+            "range": "± 2446135",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/1024",
+            "value": 40460,
+            "range": "± 280",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/1048576",
+            "value": 839224,
+            "range": "± 4154",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "decrypt_stream/104857600",
+            "value": 124676997,
+            "range": "± 1218641",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keygen",
+            "value": 12894,
+            "range": "± 86",
             "unit": "ns/iter"
           }
         ]
