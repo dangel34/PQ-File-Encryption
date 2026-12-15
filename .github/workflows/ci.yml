@@ -293,6 +293,7 @@ jobs:
       - uses: $/.github/actions/setup-rust
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
           cache-key: wasm-test
           cache-target: "true"
 

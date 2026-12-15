@@ -219,7 +219,10 @@ foreach ($lock in $excludedLocks) {
 # pqfile-node/package-lock.json records the root version and the
 # optionalDependencies pins. --package-lock-only never touches node_modules; the
 # not-yet-published platform versions are recorded as unresolved optional
-# entries, which `npm ci` accepts.
+# entries. `npm ci` accepts those only until the version is published: after
+# that it rejects the lockfile ("lock file's @dangel34/pqfile-<platform>@ does
+# not satisfy ..."), so re-run this command once publish-node.yml has finished
+# (docs/RELEASING.md, post-release steps).
 Write-Host "Regenerating pqfile-node/package-lock.json..."
 Push-Location "$root\pqfile-node"
 npm install --package-lock-only --ignore-scripts --no-audit --no-fund --silent

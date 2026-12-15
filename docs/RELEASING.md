@@ -85,6 +85,7 @@ Monitor progress in the **Actions** tab on GitHub. Once complete, open the draft
 - Run the "Verifying this release" commands from the release body against one downloaded file, exactly as written, to confirm the instructions work for that tag.
 - Update the package manifests: `python scripts/update_packaging.py vX.Y.Z`, then copy the changed files to the Homebrew tap, Scoop bucket, winget-pkgs fork and AUR repository (`packaging/README.md`). One-time setup for those channels, and for the npm macOS/Linux packages, is in `packaging/README.md`.
 - Smoke-test the downloaded binary: generate a key pair, encrypt a file, decrypt it.
+- Once "Publish Node.js bindings" has finished, refresh the npm lockfile: `cd pqfile-node && npm install --package-lock-only --ignore-scripts`, then commit `pqfile-node/package-lock.json`. The version bump had to record the new platform packages as unresolved (they weren't published yet), and CI's `npm ci` rejects that lockfile as soon as they are.
 - The Linux `.deb`/`.rpm`/AppImage and macOS DMG are new as of the packaging automation added after 4.3.0 - the first release that builds them is worth a closer look than usual: install the `.deb`/`.rpm` in a clean container/VM, mount the DMG and launch the `.app` (right-click → Open on macOS), and extract-and-run the AppImage, since none of this has been exercised by a real release yet.
 
 ---

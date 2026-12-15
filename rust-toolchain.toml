@@ -11,7 +11,13 @@
 #
 # Targets are left to the workflows (setup-rust `targets:`); add one locally
 # with `rustup target add <target>`, which applies to this toolchain.
+#
+# No `components` here on purpose: rustup installs a toolchain file's
+# components lazily on the first cargo/rustc call, and in CI that raced with
+# itself (maturin's parallel rustc probes hit "detected conflict:
+# bin/cargo-fmt"). Jobs that need clippy/rustfmt request them through
+# setup-rust's `components:` input; locally, `rustup component add clippy
+# rustfmt` once.
 [toolchain]
 channel = "1.100.1"
-components = ["rustfmt", "clippy"]
 profile = "minimal"
