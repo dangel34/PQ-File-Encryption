@@ -42,6 +42,9 @@ regexes = [
     # those words in prose or identifiers (e.g. a doc comment, or a real leaked
     # value assigned to a variable named `secret`), not just the test literals.
     '''hunter2''',
+    # Placeholder file contents in pqfile-cli/tests/git_filter.rs, which
+    # checks that the git filter encrypts a committed secrets file.
+    '''api_key=(abc123|changed)''',
     '''correct horse''',
     '''b?"correct"''',
     '''b?"secret"''',
