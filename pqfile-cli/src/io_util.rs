@@ -142,8 +142,13 @@ pub(crate) fn peek_original_size(input: &str) -> u64 {
     let Ok(file) = std::fs::File::open(input) else {
         return 0;
     };
-    let mut reader = BufReader::new(file);
-    match inspect_stream(&mut reader) {
+    peek_original_size_from(&mut BufReader::new(file))
+}
+
+/// [`peek_original_size`] for a reader positioned at the start of a `.pqf`
+/// stream. Returns 0 if the header can't be read.
+pub(crate) fn peek_original_size_from(reader: &mut impl io::Read) -> u64 {
+    match inspect_stream(reader) {
         Ok(PqfHeaderInfo::Single { original_size, .. })
         | Ok(PqfHeaderInfo::Multi { original_size, .. })
         | Ok(PqfHeaderInfo::AnonMulti { original_size, .. })

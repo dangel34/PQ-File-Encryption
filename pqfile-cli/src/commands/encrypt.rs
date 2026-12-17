@@ -200,35 +200,8 @@ pub(crate) fn run_encrypt(
         _ => None,
     };
 
-    // Load and validate recipient public keys. Each recipient can be a path to a
-    // pubkey.pem file, a certificate PEM (produced by `issue-cert`), or a
-    // `pqf1…` Bech32 recipient string.
-    let pubkey_pems: Vec<String> = recipients
-        .iter()
-        .map(|r| {
-            if pqfile::recipient_string::is_recipient_string(r) {
-                // Bech32 recipient string: decode directly; no revocation check possible.
-                pqfile::recipient_string::decode_pubkey(r)
-            } else {
-                // File path: read PEM and check for revocation.
-                let p = std::path::Path::new(r);
-                let pem = std::fs::read_to_string(p)?;
-                match resolve_cert_with_ca(
-                    &pem,
-                    p,
-                    ca_vk_pem.as_deref(),
-                    revocation_list.as_ref(),
-                    pqfile::cert::cert_use::ENCRYPT,
-                )? {
-                    Some(subject_pem) => Ok(subject_pem),
-                    None => {
-                        revoke::check_not_revoked(p, &pem)?;
-                        Ok(pem)
-                    }
-                }
-            }
-        })
-        .collect::<Result<_, _>>()?;
+    let pubkey_pems =
+        load_recipient_pems(&recipients, ca_vk_pem.as_deref(), revocation_list.as_ref())?;
     if recursive {
         if opts.pad {
             return Err(PqfileError::Io(std::io::Error::other(
@@ -288,6 +261,44 @@ pub(crate) fn run_encrypt(
         }
         run_encrypt_single(&pubkey_pems, &input, output.as_deref(), opts)
     }
+}
+
+/// Loads and validates recipient public keys. Each recipient can be a path to
+/// a pubkey.pem file, a certificate PEM (produced by `issue-cert`), or a
+/// `pqf1…` Bech32 recipient string. Key files are checked against their
+/// `.revoked` sidecar, and certificates against the CA key and revocation
+/// list when given.
+pub(crate) fn load_recipient_pems(
+    recipients: &[String],
+    ca_vk_pem: Option<&str>,
+    revocation_list: Option<&pqfile::cert::RevocationList>,
+) -> Result<Vec<String>, PqfileError> {
+    recipients
+        .iter()
+        .map(|r| {
+            if pqfile::recipient_string::is_recipient_string(r) {
+                // Bech32 recipient string: decode directly; no revocation check possible.
+                pqfile::recipient_string::decode_pubkey(r)
+            } else {
+                // File path: read PEM and check for revocation.
+                let p = std::path::Path::new(r);
+                let pem = std::fs::read_to_string(p)?;
+                match resolve_cert_with_ca(
+                    &pem,
+                    p,
+                    ca_vk_pem,
+                    revocation_list,
+                    pqfile::cert::cert_use::ENCRYPT,
+                )? {
+                    Some(subject_pem) => Ok(subject_pem),
+                    None => {
+                        revoke::check_not_revoked(p, &pem)?;
+                        Ok(pem)
+                    }
+                }
+            }
+        })
+        .collect()
 }
 
 /// Expands any `-r` value that names a configured `[groups]` entry (see

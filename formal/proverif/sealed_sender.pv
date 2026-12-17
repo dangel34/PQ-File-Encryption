@@ -1,0 +1,53 @@
+(* pqfile sealed sender. FORMAT.md section 9.
+
+   A v3 file to the recipient's encryption key whose plaintext is tag || pt,
+   the tag derived from a static-static X25519 DH between the sender's and
+   recipient's identity keys (see primitives.pvl). One chunk; stream.pv
+   covers chunking.
+
+   The honest sender S seals attacker-chosen content to any identity and
+   encryption key; the honest recipient R unseals files claiming to be from
+   any sender identity, which the attacker picks. The attacker can make its
+   own identities. sealed_sender_deniability.pv checks deniability;
+   attacks/sealed_sender_kci.pv shows what a stolen recipient identity key
+   allows. *)
+
+free xs, xr: exponent [private].   (* identity secrets of S and R *)
+free sec_ss: bitstring [private].
+
+event SentSS(G, G, bitstring).     (* sender id, recipient id, plaintext *)
+event AcceptSS(G, G, bitstring).
+
+query attacker(sec_ss).
+
+(* Authenticity for an honest sender: R accepts pt as from S only if S sealed
+   pt to R. Holds against third parties with their own identity keys, and
+   against anyone holding R's encryption key but not R's identity key. *)
+query rid: G, m: bitstring;
+  event(AcceptSS(exp(g, xs), rid, m)) ==> event(SentSS(exp(g, xs), rid, m)).
+
+let Seal(x: exponent, rid: G, pkR: pkey, pt: bitstring) =
+  let sid = exp(g, x) in
+  let t = ss_tag(ss_auth_key(exp(rid, x), sid, rid), H(pt)) in
+  new r: coins; new nb: nonce;
+  event SentSS(sid, rid, pt);
+  out(c, (kem_ct(pkR, r), nb, aead_enc(kem_ss(pkR, r), n2b(nb), empty, (t, pt)))).
+
+let Unseal(skR: skey, x: exponent) =
+  in(c, (sid: G, ct: bitstring, nb: nonce, e: bitstring));
+  let rid = exp(g, x) in
+  let (t: bitstring, pt: bitstring) = aead_dec(decap(skR, ct), n2b(nb), empty, e) in
+  if t = ss_tag(ss_auth_key(exp(sid, x), sid, rid), H(pt)) then
+  event AcceptSS(sid, rid, pt).
+
+process
+  new skR: skey; new skLeak: skey;
+  out(c, exp(g, xs)); out(c, exp(g, xr)); out(c, pk(skR));
+  (
+      !Seal(xs, exp(g, xr), pk(skR), sec_ss)
+    | !(in(c, (rid: G, p: pkey, m: bitstring)); Seal(xs, rid, p, m))
+    | !Unseal(skR, xr)
+    (* a second recipient with R's identity key, whose encryption key the
+       attacker holds: authenticity must not depend on the encryption key *)
+    | (out(c, skLeak); !Unseal(skLeak, xr))
+  )

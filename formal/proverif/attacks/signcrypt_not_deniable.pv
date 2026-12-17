@@ -1,0 +1,19 @@
+(* EXPECTED FAILURE (by design). The deniability experiment from
+   sealed_sender_deniability.pv run on signcrypt: the judge holds every
+   secret of the recipient and sees either a file the sender signcrypted
+   (left) or the best forgery the recipient can make without the sender's
+   key, a signature with its own key (right). The judge tells them apart by
+   verifying with the sender's public key, so the equivalence can't be
+   proved: signcrypt is non-repudiable, which is its purpose. *)
+
+free sskS: sskey [private].
+
+process
+  new sskR: sskey; new skR: skey;
+  out(c, spk(sskS)); out(c, sskR); out(c, skR);
+  !(
+    in(c, pt: bitstring);
+    let s = sign(choice[sskS, sskR], ctx_signcrypt, (H(pk2b(pk(skR))), H(pt))) in
+    new r: coins; new nb: nonce;
+    out(c, (kem_ct(pk(skR), r), nb, aead_enc(kem_ss(pk(skR), r), n2b(nb), empty, (s, pt))))
+  )

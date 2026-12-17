@@ -1,0 +1,24 @@
+(* Sealed-sender deniability as observational equivalence. FORMAT.md
+   section 9 claims the tag proves nothing to a third party, because the
+   recipient could have computed the same tag. Here the judge (the attacker)
+   holds every secret of the recipient, its identity key and its decryption
+   key, plus the sender's public identity, and is shown a sealed file. On the
+   left the sender made it; on the right the recipient forged it with its own
+   key. ProVerif proves the judge can't tell which.
+
+   attacks/signcrypt_not_deniable.pv runs the same experiment on signcrypt,
+   which is meant to be non-repudiable, and the equivalence fails. *)
+
+free xs: exponent [private].
+
+process
+  new xr: exponent; new skR: skey;
+  let sid = exp(g, xs) in let rid = exp(g, xr) in
+  out(c, sid); out(c, xr); out(c, skR);
+  !(
+    in(c, pt: bitstring);
+    let dh = choice[exp(rid, xs), exp(sid, xr)] in
+    let t = ss_tag(ss_auth_key(dh, sid, rid), H(pt)) in
+    new r: coins; new nb: nonce;
+    out(c, (kem_ct(pk(skR), r), nb, aead_enc(kem_ss(pk(skR), r), n2b(nb), empty, (t, pt))))
+  )

@@ -1,15 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa65, Signature, SigningKey,
-    VerifyingKey,
-};
 use pem::Pem;
 use slh_dsa::signature::Keypair as SlhKeypairTrait;
 use slh_dsa::Shake192f;
 use zeroize::Zeroizing;
 
+use crate::dsa_backend::{ActiveDsaBackend, DsaBackend, DsaVerifyError};
 use crate::error::PqfileError;
 use crate::hardware;
 use crate::passphrase;
@@ -185,29 +182,19 @@ fn slh_dsa_keygen_bytes(passphrase: Option<&str>) -> Result<SignKeygenResult, Pq
 }
 
 fn ml_dsa_keygen_bytes(passphrase: Option<&str>) -> Result<SignKeygenResult, PqfileError> {
-    let sk = SigningKey::<MlDsa65>::generate();
-    let vk = sk.verifying_key();
-
-    let vk_encoded: EncodedVerifyingKey<MlDsa65> = vk.encode();
-    let vk_bytes: &[u8] = vk_encoded.as_ref();
-
-    let seed = Zeroizing::new(sk.to_seed());
-    let seed_bytes: &[u8] = seed.as_slice();
+    // FIPS 204 ML-DSA.KeyGen is KeyGen_internal over a fresh 32-byte seed.
+    let mut seed = Zeroizing::new([0u8; SK_SEED_LEN]);
+    getrandom::fill(seed.as_mut()).map_err(|_| PqfileError::EncryptionFailure)?;
+    let sk = ActiveDsaBackend::prepare(&seed);
+    let vk = ActiveDsaBackend::verifying_key(&sk);
+    let vk_bytes: &[u8] = &vk;
 
     let vk_pem = pem::encode(&Pem::new(VK_TAG, vk_bytes.to_vec()));
     let sk_pem = if let Some(pp) = passphrase {
-        if seed_bytes.len() != SK_SEED_LEN {
-            return Err(PqfileError::InvalidKeyLength {
-                expected: SK_SEED_LEN,
-                got: seed_bytes.len(),
-            });
-        }
-        let mut seed_arr = Zeroizing::new([0u8; SK_SEED_LEN]);
-        seed_arr.copy_from_slice(seed_bytes);
-        let body = passphrase::encrypt_signing_seed(&seed_arr, pp)?;
+        let body = passphrase::encrypt_signing_seed(&seed, pp)?;
         pem::encode(&Pem::new(SK_ENC_TAG, body))
     } else {
-        crate::secret_pem::encode(SK_TAG, seed_bytes)
+        crate::secret_pem::encode(SK_TAG, &seed[..])
     };
 
     let vk_fingerprint = crate::keygen::fingerprint(vk_bytes);
@@ -344,13 +331,11 @@ pub fn sign_keygen_hardware_bytes_with_algorithm(
             got: seed.len(),
         });
     }
-    let mut seed_arr = [0u8; SK_SEED_LEN];
+    let mut seed_arr = Zeroizing::new([0u8; SK_SEED_LEN]);
     seed_arr.copy_from_slice(&seed);
-    let sk = SigningKey::<MlDsa65>::from_seed(&seed_arr.into());
-    let vk = sk.verifying_key();
-
-    let vk_encoded: EncodedVerifyingKey<MlDsa65> = vk.encode();
-    let vk_bytes: &[u8] = vk_encoded.as_ref();
+    let sk = ActiveDsaBackend::prepare(&seed_arr);
+    let vk = ActiveDsaBackend::verifying_key(&sk);
+    let vk_bytes: &[u8] = &vk;
     let vk_pem = pem::encode(&Pem::new(VK_TAG, vk_bytes.to_vec()));
     let sk_pem = pem::encode(&Pem::new(hardware::HW_TAG_SIGNING, stub_body));
     let vk_fingerprint = crate::keygen::fingerprint(vk_bytes);
@@ -390,13 +375,7 @@ pub fn sign_bytes_in(
     let failed = || PqfileError::Io(std::io::Error::other("signing failed"));
     match parse_signing_key(sk_pem, passphrase)? {
         AnySigningKey::MlDsa(sk) => {
-            let sig: Signature<MlDsa65> = sk
-                .expanded_key()
-                .sign_deterministic(data, ctx)
-                .map_err(|_| failed())?;
-            let encoded: EncodedSignature<MlDsa65> = sig.encode();
-            let bytes: &[u8] = encoded.as_ref();
-            Ok(bytes.to_vec())
+            ActiveDsaBackend::sign_deterministic(&sk, data, ctx).map_err(|()| failed())
         }
         AnySigningKey::SlhDsa(sk) => {
             let sig = sk
@@ -486,17 +465,20 @@ fn verify_with_context(
     let p = pem::parse(vk_pem).map_err(|e| PqfileError::InvalidPem(e.to_string()))?;
     match p.tag() {
         VK_TAG => {
-            let vk = decode_ml_verifying_key(p.contents())?;
+            let vk = p.contents();
+            if vk.len() != VK_LEN {
+                return Err(PqfileError::InvalidKeyLength {
+                    expected: VK_LEN,
+                    got: vk.len(),
+                });
+            }
             if sig_bytes.len() != SIG_LEN {
                 return Err(PqfileError::InvalidSignature);
             }
-            let sig = Signature::<MlDsa65>::try_from(sig_bytes)
-                .map_err(|_| PqfileError::InvalidSignature)?;
-            if vk.verify_with_context(data, ctx, &sig) {
-                Ok(())
-            } else {
-                Err(PqfileError::SignatureVerificationFailed)
-            }
+            ActiveDsaBackend::verify(vk, data, ctx, sig_bytes).map_err(|e| match e {
+                DsaVerifyError::Malformed => PqfileError::InvalidSignature,
+                DsaVerifyError::Failed => PqfileError::SignatureVerificationFailed,
+            })
         }
         SLH_VK_TAG => {
             let vk_bytes = p.contents();
@@ -562,23 +544,20 @@ pub fn default_sig_path(input: &Path) -> PathBuf {
 #[cfg(test)]
 pub(crate) fn sign_without_context_for_tests(sk_pem: &str, data: &[u8]) -> Vec<u8> {
     match parse_signing_key(sk_pem, None).unwrap() {
-        AnySigningKey::MlDsa(sk) => {
-            let sig: Signature<MlDsa65> = sk.expanded_key().sign_deterministic(data, &[]).unwrap();
-            let encoded: EncodedSignature<MlDsa65> = sig.encode();
-            let bytes: &[u8] = encoded.as_ref();
-            bytes.to_vec()
-        }
+        AnySigningKey::MlDsa(sk) => ActiveDsaBackend::sign_deterministic(&sk, data, &[]).unwrap(),
         AnySigningKey::SlhDsa(sk) => sk.try_sign_with_context(data, &[], None).unwrap().to_vec(),
     }
 }
 
 /// A parsed signing key of either supported algorithm.
 enum AnySigningKey {
-    MlDsa(Box<SigningKey<MlDsa65>>),
+    MlDsa(Box<<ActiveDsaBackend as DsaBackend>::Prepared>),
     SlhDsa(Box<slh_dsa::SigningKey<Shake192f>>),
 }
 
-fn ml_signing_key_from_seed(seed_bytes: &[u8]) -> Result<SigningKey<MlDsa65>, PqfileError> {
+fn ml_signing_key_from_seed(
+    seed_bytes: &[u8],
+) -> Result<<ActiveDsaBackend as DsaBackend>::Prepared, PqfileError> {
     let seed_arr: &[u8; SK_SEED_LEN] =
         seed_bytes
             .try_into()
@@ -586,7 +565,7 @@ fn ml_signing_key_from_seed(seed_bytes: &[u8]) -> Result<SigningKey<MlDsa65>, Pq
                 expected: SK_SEED_LEN,
                 got: seed_bytes.len(),
             })?;
-    Ok(SigningKey::<MlDsa65>::from_seed(seed_arr.into()))
+    Ok(ActiveDsaBackend::prepare(seed_arr))
 }
 
 fn parse_signing_key(
@@ -646,22 +625,6 @@ fn parse_signing_key(
             hardware::HW_TAG_SIGNING_SLH,
         ))),
     }
-}
-
-fn decode_ml_verifying_key(vk_bytes: &[u8]) -> Result<VerifyingKey<MlDsa65>, PqfileError> {
-    if vk_bytes.len() != VK_LEN {
-        return Err(PqfileError::InvalidKeyLength {
-            expected: VK_LEN,
-            got: vk_bytes.len(),
-        });
-    }
-    let vk_arr: &[u8; VK_LEN] = vk_bytes
-        .try_into()
-        .map_err(|_| PqfileError::InvalidKeyLength {
-            expected: VK_LEN,
-            got: vk_bytes.len(),
-        })?;
-    Ok(VerifyingKey::<MlDsa65>::decode(vk_arr.into()))
 }
 
 /// Encodes raw signature bytes into a PEM string suitable for writing to a `.sig` file.

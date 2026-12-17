@@ -26,7 +26,7 @@ zeroize       = { version = "1", features = ["derive"] }
 # the wire format); same crate pqfile's own resume.rs convention uses.
 blake3        = "1"
 # CTAP2 USB HID for `--fido2`; optional so a default build never needs libusb/hidraw.
-ctap-hid-fido2 = { version = "3.5", optional = true }
+ctap-hid-fido2 = { version = "3.6", optional = true }
 # Random salt generation for `fido2-enroll`; optional alongside ctap-hid-fido2.
 getrandom      = { workspace = true, optional = true }
 # Parses the GitHub API response for `check-update`; optional alongside ureq.

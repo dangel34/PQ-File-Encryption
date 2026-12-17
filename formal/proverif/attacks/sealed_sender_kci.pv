@@ -1,0 +1,28 @@
+(* EXPECTED ATTACK: key-compromise impersonation. Whoever steals R's identity
+   private key can compute the DH secret with any sender's public key, so it
+   can seal files that R accepts as from S. This is inherent to the
+   static-static DH that makes sealed sender deniable (anyone holding either
+   private key can make the tag), and docs/SECURITY.md should say so. It
+   needs R's identity key, not just R's encryption key: sealed_sender.pv
+   proves authenticity survives a leaked encryption key. *)
+
+free xs, xr: exponent [private].
+
+event SentSS(G, G, bitstring).
+event AcceptSS(G, G, bitstring).
+
+query rid: G, m: bitstring;
+  event(AcceptSS(exp(g, xs), rid, m)) ==> event(SentSS(exp(g, xs), rid, m)).
+
+let Unseal(skR: skey, x: exponent) =
+  in(c, (sid: G, ct: bitstring, nb: nonce, e: bitstring));
+  let rid = exp(g, x) in
+  let (t: bitstring, pt: bitstring) = aead_dec(decap(skR, ct), n2b(nb), empty, e) in
+  if t = ss_tag(ss_auth_key(exp(sid, x), sid, rid), H(pt)) then
+  event AcceptSS(sid, rid, pt).
+
+process
+  new skR: skey;
+  out(c, exp(g, xs)); out(c, pk(skR));
+  out(c, xr);   (* R's identity key is stolen *)
+  !Unseal(skR, xr)

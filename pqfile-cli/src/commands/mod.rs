@@ -10,6 +10,7 @@ pub(crate) mod audit;
 pub(crate) mod cert;
 pub(crate) mod decrypt;
 pub(crate) mod encrypt;
+pub(crate) mod git_filter;
 pub(crate) mod inspect;
 pub(crate) mod keygen;
 pub(crate) mod keys;

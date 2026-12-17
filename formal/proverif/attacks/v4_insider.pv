@@ -1,0 +1,37 @@
+(* EXPECTED ATTACK. A v4 file gives every recipient the same session key, so
+   one recipient (here B, whose key the attacker holds) can write different
+   content under the same header that another recipient (A) accepts. Plain
+   encryption never authenticates the sender, to one recipient or several;
+   use signcrypt or sealed sender for that. stream.pv proves integrity holds
+   when every recipient is honest. *)
+
+fun commit(key, nonce, bitstring): bitstring.
+fun cnonce(nonce, bitstring): bitstring.
+fun aad0(bitstring, bitstring, bitstring): bitstring [data].
+const c0: bitstring [data].
+const islast: bitstring [data].
+
+event Sent(key, bitstring).
+event Accept(key, bitstring).
+
+query k: key, m: bitstring, m2: bitstring;
+  event(Accept(k, m)) && event(Sent(k, m2)) ==> m = m2.
+
+let Send(pkA: pkey, pkB: pkey) =
+  in(c, (hf: bitstring, m: bitstring));
+  new K: key; new ra: coins; new rb: coins; new nb: nonce;
+  event Sent(K, m);
+  out(c, (kem_ct(pkA, ra), aead_enc(kem_ss(pkA, ra), zero_nonce, empty, k2b(K)),
+          kem_ct(pkB, rb), aead_enc(kem_ss(pkB, rb), zero_nonce, empty, k2b(K)),
+          nb, hf, aead_enc(K, cnonce(nb, c0), aad0(c0, islast, commit(K, nb, hf)), m))).
+
+let Recv(skR: skey) =
+  in(c, (ct: bitstring, w: bitstring, nb: nonce, hf: bitstring, e0: bitstring));
+  let K = b2k(aead_dec(decap(skR, ct), zero_nonce, empty, w)) in
+  let m = aead_dec(K, cnonce(nb, c0), aad0(c0, islast, commit(K, nb, hf)), e0) in
+  event Accept(K, m).
+
+process
+  new skA: skey; new skB: skey;
+  out(c, pk(skA)); out(c, skB);
+  (!Send(pk(skA), pk(skB)) | !Recv(skA))

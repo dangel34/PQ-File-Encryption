@@ -1,0 +1,33 @@
+(* EXPECTED ATTACK. Signcrypt before pqfile 4.5 signed only SHA3-256(pt),
+   with the empty context and no recipient binding. A recipient M of a file
+   from S can then decrypt it and re-encrypt sig || pt to R, who accepts it
+   as sent by S to R (surreptitious forwarding). With an empty context, a
+   detached file signature by S over the bytes SHA3-256(pt) works too.
+   signcrypt.pv proves the current construction closes both. pqfile now
+   refuses these signatures (SignatureFromOlderVersion). *)
+
+event SentSC(spkey, pkey, bitstring).
+event AcceptSC(spkey, pkey, bitstring).
+
+query v: spkey, p: pkey, m: bitstring;
+  event(AcceptSC(v, p, m)) ==> event(SentSC(v, p, m)).
+
+let Signcrypt(ssk: sskey, pkR: pkey, pt: bitstring) =
+  new r: coins; new nb: nonce;
+  let s = sign(ssk, empty, H(pt)) in
+  event SentSC(spk(ssk), pkR, pt);
+  out(c, (kem_ct(pkR, r), nb, aead_enc(kem_ss(pkR, r), n2b(nb), empty, (s, pt)))).
+
+let Signdecrypt(skR: skey, vk: spkey) =
+  in(c, (ct: bitstring, nb: nonce, e: bitstring));
+  let (s: bitstring, pt: bitstring) = aead_dec(decap(skR, ct), n2b(nb), empty, e) in
+  if sigverify(vk, empty, H(pt), s) = true then
+  event AcceptSC(vk, pk(skR), pt).
+
+process
+  new sskS: sskey; new skR: skey; new skM: skey;
+  out(c, spk(sskS)); out(c, pk(skR)); out(c, skM);
+  (
+      !(in(c, m: bitstring); Signcrypt(sskS, pk(skM), m))
+    | !Signdecrypt(skR, spk(sskS))
+  )

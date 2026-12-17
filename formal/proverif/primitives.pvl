@@ -1,0 +1,75 @@
+(* pqfile symbolic model: primitives shared by every model in this folder.
+   Load with `proverif -lib primitives <model>.pv` (run.py does this).
+
+   Symbolic (Dolev-Yao) abstractions: the attacker controls the network and
+   can apply any public function, but cannot invert hashes, break the KEM or
+   forge AEAD tags. See README.md for what that does and does not cover. *)
+
+free c: channel.
+
+type skey.     (* KEM private key *)
+type pkey.     (* KEM public key *)
+type coins.    (* encapsulation randomness *)
+type key.      (* 32-byte symmetric key *)
+type nonce.
+
+(* ---- KEM: ML-KEM-512/768/1024, X25519+ML-KEM-768 hybrid, X-Wing ----
+   All variants are modelled as one IND-CCA KEM. Anyone can encapsulate to a
+   public key and learn the shared secret; only the private key holder can
+   decapsulate. ML-KEM's implicit rejection returns an unrelated key for a
+   ciphertext made for another key, which then fails AEAD authentication;
+   here decapsulation simply fails. *)
+fun pk(skey): pkey.
+fun kem_ct(pkey, coins): bitstring.
+fun kem_ss(pkey, coins): key.
+reduc forall sk: skey, r: coins;
+  decap(sk, kem_ct(pk(sk), r)) = kem_ss(pk(sk), r).
+
+(* ---- AEAD: ChaCha20-Poly1305 (payload) and AES-256-GCM (v4 key wrap) ----
+   Symbolic AEAD is perfectly key-committing, so these models cannot show
+   what the chunk-0 key commitment adds against multi-key (partitioning
+   oracle) attacks; they check what it binds (see stream.pv). *)
+fun aead_enc(key, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: key, n: bitstring, a: bitstring, m: bitstring;
+  aead_dec(k, n, a, aead_enc(k, n, a, m)) = m.
+
+(* SHA3-256 of arbitrary data (plaintext hashes, recipient key hashes). *)
+fun H(bitstring): bitstring.
+
+(* Byte-encoding conversions. *)
+fun k2b(key): bitstring [typeConverter].
+reduc forall k: key; b2k(k2b(k)) = k.
+fun pk2b(pkey): bitstring [typeConverter].
+fun n2b(nonce): bitstring [typeConverter].
+
+const empty: bitstring [data].
+const zero_nonce: bitstring [data].
+
+(* ---- signatures: ML-DSA-65 (FIPS 204), SLH-DSA-SHAKE-192f (FIPS 205) ----
+   sign(key, context, message). Signatures do not hide the message. *)
+type sskey.
+type spkey.
+fun spk(sskey): spkey.
+fun sign(sskey, bitstring, bitstring): bitstring.
+reduc forall k: sskey, x: bitstring, m: bitstring;
+  sigverify(spk(k), x, m, sign(k, x, m)) = true.
+reduc forall k: sskey, x: bitstring, m: bitstring;
+  sigmsg(sign(k, x, m)) = m.
+
+(* FIPS 204/205 context strings, `sign::SigDomain`. *)
+const ctx_file, ctx_cert, ctx_revocation, ctx_signcrypt, ctx_audit: bitstring [data].
+
+(* ---- X25519 (sealed-sender identity keys) ----
+   Standard symbolic Diffie-Hellman: exp(exp(g, x), y) = exp(exp(g, y), x). *)
+type exponent.
+type G.
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* Sealed sender, FORMAT.md section 9:
+     auth_key = HKDF-SHA256(ikm = dh, info = "pqfile-sealed-sender-auth-v1"
+                            || sender_pk || recipient_pk)
+     tag      = SHA3-256("pqfile-sealed-sender-tag-v1" || auth_key || SHA3-256(pt)) *)
+fun ss_auth_key(G, G, G): bitstring.
+fun ss_tag(bitstring, bitstring): bitstring.

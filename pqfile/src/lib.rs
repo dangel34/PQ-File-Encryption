@@ -97,6 +97,7 @@ pub mod format;
 /// Key generation: ML-KEM (512/768/1024), hybrid X25519+ML-KEM-768.
 pub mod keygen;
 
+pub(crate) mod dsa_backend;
 /// Owner-only, atomic writes for private key and share material.
 pub mod fsutil;
 pub(crate) mod kem_backend;

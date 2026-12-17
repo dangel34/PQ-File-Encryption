@@ -1,12 +1,12 @@
 name: Feature Checks
 
 # Compile + test coverage for the workspace's off-by-default cargo features
-# (fido2, kem-libcrux, tlock, stego, audit, age-files, age-migrate; fec is also here for pqfile-cli's
+# (fido2, kem-libcrux, dsa-libcrux, tlock, stego, audit, age-files, age-migrate; fec is also here for pqfile-cli's
 # own copy of the feature - see that entry's comment). None of these is
 # exercised by the
 # release pipeline (release.yml only ever builds pqfile-cli with
 # --features update-check,age-migrate (which implies age-files), and pqfile-desktop forces on fido2/update-check
-# for the GUI - kem-libcrux/tlock/stego are never compiled into any shipped
+# for the GUI - kem-libcrux/dsa-libcrux/tlock/stego are never compiled into any shipped
 # artifact) or by ci.yml's default test-and-lint job, so without this,
 # feature-gated code (an entire additional wire format for tlock, a whole
 # steganography subsystem, an alternate formally-verified crypto backend)
@@ -50,6 +50,14 @@ jobs:
           # pqfile/tests/kem_oracle.rs (a plain dev-dependency, unaffected by
           # this feature) already proves the two backends agree byte-for-byte.
           - feature: kem-libcrux
+            packages: pqfile
+            needs_linux_deps: false
+          # dsa-libcrux: swaps the ML-DSA-65 backend from `ml-dsa` to
+          # Cryspen's `libcrux-ml-dsa` (only partly formally verified).
+          # Library crate only. pqfile/tests/dsa_oracle.rs already proves the
+          # two agree byte-for-byte; this runs the whole suite (Wycheproof
+          # vectors, certs, signcrypt, audit log) on the libcrux backend.
+          - feature: dsa-libcrux
             packages: pqfile
             needs_linux_deps: false
           # tlock: time-locked encryption (v11 format), pulls in the only

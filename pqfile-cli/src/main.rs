@@ -654,6 +654,16 @@ enum Command {
         #[command(subcommand)]
         action: TlockCommand,
     },
+    /// Git clean/smudge filter: encrypt chosen paths inside a git repository.
+    ///
+    /// Run `pqfile git-filter install` once per clone, then mark paths in
+    /// .gitattributes with `filter=pqfile diff=pqfile`. Files are encrypted on
+    /// `git add` to the recipients in `.pqfile-recipients` and decrypted on
+    /// checkout. Without a key, checkouts leave the ciphertext in place.
+    GitFilter {
+        #[command(subcommand)]
+        action: GitFilterCommand,
+    },
     /// Print a shell completion script to stdout.
     ///
     /// Examples:
@@ -1241,6 +1251,52 @@ enum AgeCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum GitFilterCommand {
+    /// Register the filter and diff driver in this repository's .git/config.
+    Install {
+        /// Private key that checkouts and diffs decrypt with. Without it,
+        /// the config file's `key` is used, or files stay encrypted.
+        #[arg(short = 'k', value_name = "PRIVKEY")]
+        key: Option<PathBuf>,
+        /// Command git runs for the filter (default: `pqfile` on PATH).
+        #[arg(long, value_name = "COMMAND", default_value = "pqfile")]
+        program: String,
+    },
+    /// Encrypt stdin to stdout (git runs this on `git add`). Needs no secret.
+    Clean {
+        /// Recipient (pqf1… string or pubkey path); repeatable. Defaults to
+        /// `.pqfile-recipients`, then the config file's `recipient`.
+        #[arg(short = 'r', value_name = "PUBKEY", action = clap::ArgAction::Append)]
+        recipients: Vec<String>,
+        /// Path of the file in the repository (git's %f).
+        path: String,
+    },
+    /// Decrypt stdin to stdout (git runs this on checkout).
+    Smudge {
+        /// Private key. Defaults to the config file's `key`; with neither,
+        /// the file is left encrypted.
+        #[arg(short = 'k', value_name = "PRIVKEY")]
+        key: Option<PathBuf>,
+        /// Recipients, as for `clean` (only used to fill the cache).
+        #[arg(short = 'r', value_name = "PUBKEY", action = clap::ArgAction::Append)]
+        recipients: Vec<String>,
+        /// Path of the file in the repository (git's %f).
+        path: String,
+    },
+    /// Print a file's plaintext for `git diff` (the diff driver's textconv).
+    Textconv {
+        /// Private key, as for `smudge`.
+        #[arg(short = 'k', value_name = "PRIVKEY")]
+        key: Option<PathBuf>,
+        /// File to show.
+        file: PathBuf,
+    },
+    /// Delete this clone's filter cache (run after changing recipients,
+    /// before `git add --renormalize .`).
+    ClearCache,
+}
+
 #[cfg(feature = "tlock")]
 #[derive(Subcommand)]
 enum TlockCommand {
@@ -1554,6 +1610,23 @@ fn run(cli: Cli) -> Result<(), PqfileError> {
         #[cfg(feature = "tlock")]
         Command::Tlock { action } => match action {
             TlockCommand::Round { when, relay } => run_tlock_round(&when, relay, json),
+        },
+        Command::GitFilter { action } => match action {
+            GitFilterCommand::Install { key, program } => {
+                commands::git_filter::run_install(key, &program)
+            }
+            GitFilterCommand::Clean { recipients, path } => {
+                commands::git_filter::run_clean(&path, recipients, no_config)
+            }
+            GitFilterCommand::Smudge {
+                key,
+                recipients,
+                path,
+            } => commands::git_filter::run_smudge(&path, key, recipients, no_config),
+            GitFilterCommand::Textconv { key, file } => {
+                commands::git_filter::run_textconv(&file, key, no_config)
+            }
+            GitFilterCommand::ClearCache => commands::git_filter::run_clear_cache(),
         },
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "pqfile", &mut io::stdout());

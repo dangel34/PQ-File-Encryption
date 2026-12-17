@@ -30,7 +30,7 @@ qrcode = { version = "0.15", default-features = false, features = ["image"] }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 # CTAP2 USB HID for the FIDO2 second factor; optional so a default native build
 # never needs libusb/hidraw. No WASM target exists for this crate.
-ctap-hid-fido2 = { version = "3.5", optional = true }
+ctap-hid-fido2 = { version = "3.6", optional = true }
 # Random challenge/salt generation for FIDO2 enroll/derive; optional alongside it.
 getrandom = { workspace = true, optional = true }
 # HTTP client for the update-check panel only; optional and native-only (no

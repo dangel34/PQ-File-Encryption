@@ -1,0 +1,149 @@
+(* pqfile v3 (single recipient) and v4 (multi-recipient) files.
+   FORMAT.md sections 4 and 5.2/5.5.
+
+   v3: the session key K is the KEM shared secret.
+   v4: K is random; each recipient slot holds a KEM ciphertext and
+       AES-256-GCM(ss, nonce = 0, aad = empty, K).
+   Both: STREAM chunks under ChaCha20-Poly1305 with
+       nonce = BASE_NONCE[0..8] || counter
+       aad   = "pqfile" || counter || is_last || commitment (chunk 0 only)
+       commitment = SHA3-256("pqfile-session-key-commitment-v3" || K ||
+                             header fields || BASE_NONCE || ORIGINAL_SIZE)
+   Files are modelled with one or two chunks; that is enough to show
+   truncation, extension and reordering are caught.
+
+   `hf` stands for every header field the v3 commitment binds (chunk_size,
+   compression_algo, the v10 KDF fields, ORIGINAL_SIZE); the attacker picks
+   its value for honest sends. *)
+
+fun commit(key, nonce, bitstring): bitstring.
+fun cnonce(nonce, bitstring): bitstring.
+fun aad0(bitstring, bitstring, bitstring): bitstring [data].  (* counter, is_last, commitment *)
+fun aadn(bitstring, bitstring): bitstring [data].             (* counter, is_last *)
+const c0, c1: bitstring [data].
+const notlast, islast: bitstring [data].
+
+(* Plaintexts honest senders encrypt to honest recipients. *)
+free sec_v3_0, sec_v3_1, sec_one, sec_v4_0, sec_v4_1: bitstring [private].
+
+(* The bool is true when every recipient of the file is honest. *)
+event SentTwo(bool, key, nonce, bitstring, bitstring, bitstring).
+event SentOne(bool, key, nonce, bitstring, bitstring).
+event AcceptTwo(pkey, key, nonce, bitstring, bitstring, bitstring).
+event AcceptOne(pkey, key, nonce, bitstring, bitstring).
+event SentV4Key(bool, key).
+event AcceptV3Key(key).
+
+(* Secrecy: plaintext sent to honest recipients stays secret. *)
+query attacker(sec_v3_0).
+query attacker(sec_v3_1).
+query attacker(sec_one).
+query attacker(sec_v4_0).
+query attacker(sec_v4_1).
+
+(* Integrity: if a recipient accepts a file under the session key an honest
+   sender used for honest recipients, it accepts exactly the header fields
+   and plaintext sent. (When a file has a recipient the attacker controls,
+   the attacker knows K and can re-wrap it into a v4 slot for anyone; that
+   is inherent to multi-recipient encryption and shown in
+   attacks/v4_insider.pv.) *)
+query p: pkey, k: key, n: nonce, n2: nonce, h: bitstring, h2: bitstring,
+      a: bitstring, a2: bitstring, b: bitstring, b2: bitstring;
+  event(AcceptTwo(p, k, n, h, a, b)) && event(SentTwo(true, k, n2, h2, a2, b2))
+    ==> n = n2 && h = h2 && a = a2 && b = b2.
+query p: pkey, k: key, n: nonce, n2: nonce, h: bitstring, h2: bitstring,
+      a: bitstring, a2: bitstring;
+  event(AcceptOne(p, k, n, h, a)) && event(SentOne(true, k, n2, h2, a2))
+    ==> n = n2 && h = h2 && a = a2.
+
+(* Truncation and extension: a two-chunk file never decrypts as a one-chunk
+   file under the same key, and vice versa. *)
+query p: pkey, k: key, n: nonce, n2: nonce, h: bitstring, h2: bitstring,
+      a: bitstring, a2: bitstring, b2: bitstring;
+  event(AcceptOne(p, k, n, h, a)) && event(SentTwo(true, k, n2, h2, a2, b2)) ==> false.
+query p: pkey, k: key, n: nonce, n2: nonce, h: bitstring, h2: bitstring,
+      a: bitstring, b: bitstring, a2: bitstring;
+  event(AcceptTwo(p, k, n, h, a, b)) && event(SentOne(true, k, n2, h2, a2)) ==> false.
+
+(* Cross-format key confusion: a v4 session key is never accepted as the
+   session key of a v3 file (where K is a KEM shared secret). *)
+query k: key; event(AcceptV3Key(k)) && event(SentV4Key(true, k)) ==> false.
+
+(* ---- senders ---- *)
+
+let SendV3(honest: bool, pkR: pkey, m0: bitstring, m1: bitstring) =
+  in(c, hf: bitstring);
+  new r: coins; new nb: nonce;
+  let K = kem_ss(pkR, r) in
+  event SentTwo(honest, K, nb, hf, m0, m1);
+  out(c, (kem_ct(pkR, r), nb, hf,
+          aead_enc(K, cnonce(nb, c0), aad0(c0, notlast, commit(K, nb, hf)), m0),
+          aead_enc(K, cnonce(nb, c1), aadn(c1, islast), m1))).
+
+let SendV3One(honest: bool, pkR: pkey, m0: bitstring) =
+  in(c, hf: bitstring);
+  new r: coins; new nb: nonce;
+  let K = kem_ss(pkR, r) in
+  event SentOne(honest, K, nb, hf, m0);
+  out(c, (kem_ct(pkR, r), nb, hf,
+          aead_enc(K, cnonce(nb, c0), aad0(c0, islast, commit(K, nb, hf)), m0))).
+
+let SendV4(honest: bool, pkA: pkey, pkB: pkey, m0: bitstring, m1: bitstring) =
+  in(c, hf: bitstring);
+  new K: key; new ra: coins; new rb: coins; new nb: nonce;
+  event SentV4Key(honest, K);
+  event SentTwo(honest, K, nb, hf, m0, m1);
+  out(c, (kem_ct(pkA, ra), aead_enc(kem_ss(pkA, ra), zero_nonce, empty, k2b(K)),
+          kem_ct(pkB, rb), aead_enc(kem_ss(pkB, rb), zero_nonce, empty, k2b(K)),
+          nb, hf,
+          aead_enc(K, cnonce(nb, c0), aad0(c0, notlast, commit(K, nb, hf)), m0),
+          aead_enc(K, cnonce(nb, c1), aadn(c1, islast), m1))).
+
+(* ---- recipients ---- *)
+
+let RecvV3(skR: skey) =
+  in(c, (ct: bitstring, nb: nonce, hf: bitstring, e0: bitstring, e1: bitstring));
+  let K = decap(skR, ct) in
+  let m0 = aead_dec(K, cnonce(nb, c0), aad0(c0, notlast, commit(K, nb, hf)), e0) in
+  let m1 = aead_dec(K, cnonce(nb, c1), aadn(c1, islast), e1) in
+  event AcceptV3Key(K);
+  event AcceptTwo(pk(skR), K, nb, hf, m0, m1).
+
+let RecvV3One(skR: skey) =
+  in(c, (ct: bitstring, nb: nonce, hf: bitstring, e0: bitstring));
+  let K = decap(skR, ct) in
+  let m0 = aead_dec(K, cnonce(nb, c0), aad0(c0, islast, commit(K, nb, hf)), e0) in
+  event AcceptV3Key(K);
+  event AcceptOne(pk(skR), K, nb, hf, m0).
+
+(* v4: the attacker chooses which slot the recipient tries. *)
+let RecvV4(skR: skey) =
+  in(c, (ct: bitstring, w: bitstring, nb: nonce, hf: bitstring, e0: bitstring, e1: bitstring));
+  let ss = decap(skR, ct) in
+  let K = b2k(aead_dec(ss, zero_nonce, empty, w)) in
+  let m0 = aead_dec(K, cnonce(nb, c0), aad0(c0, notlast, commit(K, nb, hf)), e0) in
+  let m1 = aead_dec(K, cnonce(nb, c1), aadn(c1, islast), e1) in
+  event AcceptTwo(pk(skR), K, nb, hf, m0, m1).
+
+process
+  new skA: skey; new skB: skey;
+  let pkA = pk(skA) in let pkB = pk(skB) in
+  out(c, pkA); out(c, pkB);
+  (
+    (* honest sends of secret plaintext to honest recipients *)
+      !SendV3(true, pkA, sec_v3_0, sec_v3_1)
+    | !SendV3One(true, pkA, sec_one)
+    | !SendV4(true, pkA, pkB, sec_v4_0, sec_v4_1)
+    (* honest sends of attacker-chosen plaintext to honest recipients *)
+    | !(in(c, (m0: bitstring, m1: bitstring)); SendV3(true, pkA, m0, m1))
+    | !(in(c, (m0: bitstring, m1: bitstring)); SendV3(true, pkB, m0, m1))
+    | !(in(c, m0: bitstring); SendV3One(true, pkA, m0))
+    | !(in(c, (m0: bitstring, m1: bitstring)); SendV4(true, pkA, pkB, m0, m1))
+    (* honest sends to attacker-chosen keys, which may be the attacker's *)
+    | !(in(c, (p: pkey, m0: bitstring, m1: bitstring)); SendV3(false, p, m0, m1))
+    | !(in(c, (p: pkey, m0: bitstring)); SendV3One(false, p, m0))
+    | !(in(c, (p: pkey, q: pkey, m0: bitstring, m1: bitstring)); SendV4(false, p, q, m0, m1))
+    (* both honest recipients accept every format *)
+    | !RecvV3(skA) | !RecvV3One(skA) | !RecvV4(skA)
+    | !RecvV3(skB) | !RecvV3One(skB) | !RecvV4(skB)
+  )

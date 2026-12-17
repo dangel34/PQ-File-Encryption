@@ -1,0 +1,56 @@
+(* pqfile signcrypt. FORMAT.md section 8.
+
+   A v3 file to the recipient whose plaintext is sig || pt, with
+     sig = Sign(sender, ctx = "pqfile-v1/signcrypt",
+                SHA3-256(recipient public key) || SHA3-256(pt)).
+   The v3 envelope is reduced to one chunk; stream.pv covers chunking and
+   the header commitment.
+
+   The attacker holds a third key pair M and receives signcrypted files from
+   the sender to M. The sender's signing key is also used for detached file
+   signatures, certificates, revocation lists and audit records over
+   attacker-chosen content (nothing stops one key from serving every role). *)
+
+free sec_sc: bitstring [private].
+
+event SentSC(spkey, pkey, bitstring).
+event AcceptSC(spkey, pkey, bitstring).
+
+(* Secrecy of a file signcrypted from the honest sender to the honest
+   recipient. *)
+query attacker(sec_sc).
+
+(* Sender authenticity: if R accepts pt as signcrypted by S to R, then S
+   signcrypted pt to R. In particular M can't decrypt S's file to M and
+   re-encrypt it to R, and no other signature S makes can be passed off as a
+   signcrypt. *)
+query v: spkey, p: pkey, m: bitstring;
+  event(AcceptSC(v, p, m)) ==> event(SentSC(v, p, m)).
+
+let Signcrypt(ssk: sskey, pkR: pkey, pt: bitstring) =
+  new r: coins; new nb: nonce;
+  let s = sign(ssk, ctx_signcrypt, (H(pk2b(pkR)), H(pt))) in
+  event SentSC(spk(ssk), pkR, pt);
+  out(c, (kem_ct(pkR, r), nb, aead_enc(kem_ss(pkR, r), n2b(nb), empty, (s, pt)))).
+
+let Signdecrypt(skR: skey, vk: spkey) =
+  in(c, (ct: bitstring, nb: nonce, e: bitstring));
+  let K = decap(skR, ct) in
+  let (s: bitstring, pt: bitstring) = aead_dec(K, n2b(nb), empty, e) in
+  if sigverify(vk, ctx_signcrypt, (H(pk2b(pk(skR))), H(pt)), s) = true then
+  event AcceptSC(vk, pk(skR), pt).
+
+process
+  new sskS: sskey; new skR: skey; new skM: skey;
+  out(c, spk(sskS)); out(c, pk(skR)); out(c, skM);
+  (
+      !Signcrypt(sskS, pk(skR), sec_sc)
+    (* S signcrypts attacker-chosen content to any key, including M's *)
+    | !(in(c, (p: pkey, m: bitstring)); Signcrypt(sskS, p, m))
+    (* the same signing key in its other roles, over attacker-chosen content *)
+    | !(in(c, m: bitstring); out(c, sign(sskS, ctx_file, m)))
+    | !(in(c, m: bitstring); out(c, sign(sskS, ctx_cert, m)))
+    | !(in(c, m: bitstring); out(c, sign(sskS, ctx_revocation, m)))
+    | !(in(c, m: bitstring); out(c, sign(sskS, ctx_audit, m)))
+    | !Signdecrypt(skR, spk(sskS))
+  )

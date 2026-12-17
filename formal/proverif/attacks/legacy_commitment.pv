@@ -1,0 +1,39 @@
+(* EXPECTED ATTACK. Files without VERSION_AUTH_BIT (pqfile <= 4.2.4) use the
+   v2 commitment, which binds only BASE_NONCE and ORIGINAL_SIZE. Header
+   fields outside it, such as compression_algo, can then be changed without
+   chunk-0 authentication failing. stream.pv proves the v3 commitment closes
+   this. (In the real format a flipped field usually also breaks parsing or
+   decompression; the symbolic model shows the binding gap itself.) *)
+
+fun commit_v2(key, nonce, bitstring): bitstring.
+fun cnonce(nonce, bitstring): bitstring.
+fun aad0(bitstring, bitstring, bitstring): bitstring [data].
+const c0: bitstring [data].
+const islast: bitstring [data].
+(* header fields: (compression_algo, original_size) *)
+fun hdr(bitstring, bitstring): bitstring [data].
+
+event Sent(key, bitstring, bitstring).
+event Accept(key, bitstring, bitstring).
+
+query k: key, h: bitstring, h2: bitstring, m: bitstring, m2: bitstring;
+  event(Accept(k, h, m)) && event(Sent(k, h2, m2)) ==> h = h2 && m = m2.
+
+let Send(pkR: pkey) =
+  in(c, (comp: bitstring, size: bitstring, m: bitstring));
+  new r: coins; new nb: nonce;
+  let K = kem_ss(pkR, r) in
+  event Sent(K, hdr(comp, size), m);
+  out(c, (kem_ct(pkR, r), nb, hdr(comp, size),
+          aead_enc(K, cnonce(nb, c0), aad0(c0, islast, commit_v2(K, nb, size)), m))).
+
+let Recv(skR: skey) =
+  in(c, (ct: bitstring, nb: nonce, hf: bitstring, e0: bitstring));
+  let hdr(comp: bitstring, size: bitstring) = hf in
+  let K = decap(skR, ct) in
+  let m = aead_dec(K, cnonce(nb, c0), aad0(c0, islast, commit_v2(K, nb, size)), e0) in
+  event Accept(K, hf, m).
+
+process
+  new skA: skey; out(c, pk(skA));
+  (!Send(pk(skA)) | !Recv(skA))

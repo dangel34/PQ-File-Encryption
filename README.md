@@ -625,7 +625,7 @@ pqfile unseal -k bob-privkey.pem \
   -s alice-identity/identity_pubkey.pem document.pdf.pqf
 ```
 
-Unlike `signcrypt`, which embeds a non-repudiable ML-DSA/SLH-DSA signature, sealed sender proves the sender's identity only to the specific intended recipient. The authentication tag is derived from a static X25519 Diffie-Hellman between the sender's and recipient's identity keys, so computing it requires only one party's private key plus the other's public key - the recipient could have forged an identical tag themselves, and no third party can ever confirm who really sent the file. Useful when the existence of a communication relationship is itself sensitive. `unseal` buffers the plaintext internally and only releases it once the tag verifies; stdin is not supported for `seal` (two passes are required, as with `signcrypt`).
+Unlike `signcrypt`, which embeds a non-repudiable ML-DSA/SLH-DSA signature, sealed sender proves the sender's identity only to the specific intended recipient. The authentication tag is derived from a static X25519 Diffie-Hellman between the sender's and recipient's identity keys, so computing it requires only one party's private key plus the other's public key - the recipient could have forged an identical tag themselves, and no third party can ever confirm who really sent the file. Useful when the existence of a communication relationship is itself sensitive. The same property means that whoever steals the recipient's identity private key can also forge sealed files that recipient accepts from any sender (see `docs/SECURITY.md`). `unseal` buffers the plaintext internally and only releases it once the tag verifies; stdin is not supported for `seal` (two passes are required, as with `signcrypt`).
 
 ### Steganographic key backup (`stego` cargo feature)
 
@@ -702,6 +702,32 @@ pqfile extract bundle.pqf -k privkey.pem -o recovered/ --force
 ```
 
 Archives use the PQFA format: a streaming authenticated payload where the plaintext is a structured entry sequence. Each entry stores the original relative path and file data. Every chunk is authenticated before its bytes are written, but authentication is per chunk, not per archive: if a damaged or crafted archive fails partway through, the files extracted before that point stay on disk. Anyone with your public key can build an archive for you, so entry names are treated as untrusted. `extract` refuses to overwrite an existing file unless `--force` is given, never writes through a symlink in the output directory, and rejects archives with duplicate entry names. Path traversal attempts (entries containing `..`) are rejected. `--recursive` rejects symlinks and special files (devices, FIFOs, sockets) during the walk, and entry names that collide — including case-insensitively, which would overwrite each other when extracted on Windows or macOS — are rejected at pack time.
+
+### Encrypt files inside a git repository
+
+`pqfile git-filter` is a git clean/smudge filter: files you mark in `.gitattributes` are encrypted on `git add` and decrypted on checkout, while the rest of the repository stays plaintext.
+
+```bash
+# Once per clone: register the filter and diff driver in .git/config
+pqfile git-filter install -k ~/keys/privkey.pem
+
+# Once per repository: list recipients (pqf1... strings or pubkey paths) and commit
+printf 'pqf1...\nkeys/bob.pem\n' > .pqfile-recipients
+echo 'secrets/** filter=pqfile diff=pqfile' >> .gitattributes
+git add .pqfile-recipients .gitattributes secrets/
+git commit -m "Encrypt secrets/"
+
+# Encrypt files that were already committed in plaintext
+git add --renormalize .
+```
+
+- **`clean` needs no secret**, only the recipients' public keys, so CI and teammates without a key can still add and change encrypted files.
+- **Checkout never fails for lack of a key.** Without a key, or with a key the file isn't encrypted to, the file stays encrypted in the working tree and git prints a warning.
+- **`git diff` and `git log -p` show plaintext** through the `textconv` diff driver when a key is configured. Git still stores and transfers only ciphertext. A changed file's blob changes completely, so history records that it changed and its approximate size, not what changed.
+- **Changing recipients.** Edit `.pqfile-recipients`, then run `pqfile git-filter clear-cache` and `git add --renormalize .` to re-encrypt every file. Removing a recipient doesn't remove their access to older commits.
+- **Passphrase-protected keys** are prompted for on every file git checks out. A hardware key (`keygen --hardware`) avoids the prompts.
+
+pqfile encryption is randomized, so to keep untouched files from showing as modified, the filter keeps a cache under `.git/pqfile-filter/` that reuses a file's committed ciphertext while its plaintext and the recipient set are unchanged. The cache stays on your machine, but it holds a hash of each encrypted file's plaintext. Someone with a copy of `.git` but not the working tree could use it to check guesses of a short secret.
 
 ### Threshold key splitting (Shamir)
 
@@ -1304,7 +1330,8 @@ Every push and pull request also runs `cargo clippy`, `cargo fmt --check`, `carg
 | linux-keyutils-keyring-store | 1 | Linux kernel keyutils session-keyring backend (Linux only) |
 | tokio            | 1       | Async runtime backing `async_io` (optional, feature `"async"`)  |
 | memsec           | 0.7     | `mlock`/`VirtualLock` for in-flight secrets (`secret.rs`'s `LockedSecret`)  |
-| libcrux-ml-kem   | 0.0.11  | Optional F*-verified ML-KEM backend (`kem-libcrux` feature); agrees byte-for-byte with the default RustCrypto `ml-kem` on FIPS 203, proven by a cross-implementation oracle test |
+| libcrux-ml-kem   | 0.0.13  | Optional F*-verified ML-KEM backend (`kem-libcrux` feature); agrees byte-for-byte with the default RustCrypto `ml-kem` on FIPS 203, proven by a cross-implementation oracle test |
+| libcrux-ml-dsa   | 0.0.13  | Optional partially verified ML-DSA-65 backend (`dsa-libcrux` feature); keys and signatures agree byte-for-byte with the default RustCrypto `ml-dsa`, proven by `tests/dsa_oracle.rs` |
 
 ### pqfile-cli (CLI binary, additional to the above)
 

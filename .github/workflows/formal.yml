@@ -1,0 +1,56 @@
+name: Formal models
+
+# Runs the ProVerif protocol models in formal/proverif/ (see its README.md):
+# every property query must prove true and every query in attacks/ must
+# fail. The models don't depend on the Rust code, so this runs only when
+# they change, plus weekly and on demand to catch a toolchain change.
+#
+# Ubuntu doesn't package ProVerif, so this builds the official 2.05 source
+# release with Ubuntu's OCaml, pinned by SHA-256, instead of pulling in a
+# third-party setup action. Without the GTK interactive tool the build takes
+# about a minute.
+on:
+  push:
+    branches: [main]
+    paths: ['formal/**', '.github/workflows/formal.yml']
+  pull_request:
+    paths: ['formal/**', '.github/workflows/formal.yml']
+  schedule:
+    - cron: '0 5 * * 1'  # 05:00 UTC every Monday
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROVERIF_VERSION: "2.05"
+  PROVERIF_SHA256: 4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4
+
+jobs:
+  proverif:
+    name: ProVerif models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install OCaml
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ocaml-nox ocamlbuild ocaml-findlib
+
+      - name: Build ProVerif ${{ env.PROVERIF_VERSION }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o proverif.tar.gz \
+            "https://bblanche.gitlabpages.inria.fr/proverif/proverif${PROVERIF_VERSION}.tar.gz"
+          echo "${PROVERIF_SHA256}  proverif.tar.gz" | sha256sum -c -
+          tar -xzf proverif.tar.gz
+          cd "proverif${PROVERIF_VERSION}"
+          ./build -nointeract
+          echo "PROVERIF=$PWD/proverif" >> "$GITHUB_ENV"
+
+      - name: Check every model
+        run: python3 formal/proverif/run.py

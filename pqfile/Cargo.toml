@@ -34,7 +34,7 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 # >=0.1.1 required: 0.1.0-rc.3 and earlier carry a Decompose timing side-channel
 # (RUSTSEC-2025-0144) and a signature-malleability regression (GHSA-5x2r-hc65-25f9),
 # both fixed by 0.1.0-rc.4. Do not loosen this floor.
-ml-dsa = { version = "0.1.1", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1.3", features = ["getrandom", "zeroize"] }
 # Stable 0.2.0 released 2026-12-03 (previously pinned to 0.2.0-rc.5). This is the only
 # SLH-DSA backend; the KAT and compat-vector suites pin its output byte-for-byte.
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
@@ -94,6 +94,9 @@ memsec = { version = "0.7", default-features = false, features = ["use_os"] }
 # unconditionally below as a dev-dependency so tests/kem_oracle.rs runs on
 # every `cargo test` regardless of feature flags; Cargo unions the two.
 libcrux-ml-kem = { version = "0.0.13", optional = true }
+# Optional partially verified ML-DSA backend (`dsa-libcrux` feature). Also a
+# dev-dependency below so tests/dsa_oracle.rs runs on every `cargo test`.
+libcrux-ml-dsa = { version = "0.0.13", optional = true, default-features = false, features = ["std", "mldsa65"] }
 # Time-lock encryption (`tlock` feature): IBE over the drand beacon (tlock) and
 # a synchronous (ureq-based, no tokio) drand HTTP client (drand_core). This is
 # the only network-capable dependency in the workspace; both are optional so a
@@ -122,6 +125,12 @@ timing-tests = []
 # proves the two agree byte-for-byte on FIPS 203. See docs/ROADMAP.md, "Optional
 # formally verified ML-KEM backend".
 kem-libcrux = ["dep:libcrux-ml-kem"]
+# Opt into Cryspen's libcrux-ml-dsa as the ML-DSA-65 backend instead of the
+# default RustCrypto ml-dsa. No change to keys or signatures:
+# pqfile/tests/dsa_oracle.rs proves the two agree byte-for-byte on FIPS 204.
+# Only part of libcrux-ml-dsa is formally verified (arithmetic, NTT,
+# serialization). See docs/ROADMAP.md, "Optional verified ML-DSA backend".
+dsa-libcrux = ["dep:libcrux-ml-dsa"]
 # Time-locked encryption (V11 format): encrypt --tlock-round is fully offline;
 # decrypt fetches a drand beacon signature over the network. See docs/ROADMAP.md,
 # "Time-locked encryption".
@@ -173,6 +182,8 @@ proptest = "1"
 # `kem-libcrux` feature (which also depends on this crate, see [dependencies]
 # above) is enabled.
 libcrux-ml-kem = "0.0.13"
+# Same arrangement for tests/dsa_oracle.rs and the `dsa-libcrux` feature.
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["std", "mldsa65"] }
 gungraun = "0.20.1"
 
 [[bench]]
